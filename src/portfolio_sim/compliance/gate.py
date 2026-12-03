@@ -1,0 +1,378 @@
+"""The ComplianceGate: the only issuer of ApprovedOrder (deterministic plain code, no LLM).
+
+Two entry points, so authority never comes from order fields an agent could set:
+
+* :meth:`ComplianceGate.review` — agent proposals. Any order with ``forced=True`` is rejected (G6):
+  ``forced`` and ``source`` are plain fields that a buggy or prompt-injected agent could set.
+* :meth:`ComplianceGate.review_forced` — called only by the orchestrator with the monitor's
+  corrective batch. The only path where forced orders are approved and B5 (turnover) is waived;
+  non-forced orders are rejected (G5). Agents never hold a reference to the gate.
+
+Review algorithm (deterministic; same inputs -> same decision, whatever the input order):
+
+1. **Structural screen** — reject: G1 order for another client; G2 duplicate order_id in the batch
+   or already approved earlier; G3 decision_day != market day; G4 buy and sell of the same
+   instrument in one batch; G5/G6 forced flag on the wrong entry point; H1 unknown instrument.
+2. **Canonical order** — sells before buys, then by (instrument_id, order_id, quantity).
+3. **Pre-clip** (recorded as repairs) — a sell above the held quantity is clipped to the holding
+   (H3); any order above the firm's remaining ADV allowance for the day is clipped (H7). An order
+   clipped to 0 is rejected.
+4. **Whole batch** — project the whole canonical batch onto the portfolio. If every rule passes,
+   approve it unchanged. This is why orders that pass individually but breach together are caught:
+   rules only ever see the projected post-batch state.
+5. **Greedy repair** otherwise — walk the canonical list keeping an accepted prefix S (which passes):
+   accept the next order at full quantity if S + order passes; else binary-search the largest
+   quantity in [1, q-1] that passes and accept it (a repair); else reject it with the violations
+   found at full quantity. Every candidate is checked against the original ``before``.
+6. **Final re-check** of the approved set; a failure raises AssertionError (a gate bug — never
+   hidden).
+7. **Issue** approval ids ``APR-{day:04d}-{seq:06d}``, record them in the registry, add the volume
+   to the firm-wide ADV usage, append the decision to the audit log.
+
+Why the binary search in step 5 finds the exact largest passing quantity
+-----------------------------------------------------------------------
+Fix the accepted prefix S (it passed) and vary one order's quantity q >= 0. q passes iff every
+constraint holds, so the passing set is the intersection of one set per constraint; each is an
+interval containing 0:
+
+* q = 0 gives state S, which passes.
+* Hard constraints are monotone in q. Projected cash is non-increasing in q for a buy (``to_money``
+  and ``bps_cost`` rounding are monotone non-decreasing in notional) and non-decreasing for a sell,
+  so H4 and H5 hold on an initial segment. H3 (quantity >= 0) and H7 (|dq| + used <= cap) are
+  monotone; H1, H2, H6 do not depend on q > 0.
+* Every band measure is monotone or convex in q. The valuation projection is exact and conserves
+  the total T (trades at close, no costs), so every instrument/issuer/sector weight is affine in q
+  and ``max(0, affine)`` is convex. The earmarked B3 class weights are monotone in q. Portfolio vol
+  ``sqrt(w' Σ w)`` is convex in w for a PSD Σ, hence convex in q. B5 turnover is non-decreasing.
+* On q >= 0, a sublevel set {q : f(q) <= c} of a convex or a monotone f that contains q = 0 is an
+  interval [0, b].
+
+So the passing set is [0, min b], pass/fail is a threshold in q, and binary search returns its
+exact maximum. (Float rounding in B4 is absorbed by ``vol_tolerance``.) Each accepted quantity is
+still re-checked, so even if the assumption failed the only consequence would be a smaller
+approved trade — never an unsafe approval. A Hypothesis test checks the monotonicity directly.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+
+from portfolio_sim.domain import ApprovedOrder, Client, Order, Portfolio, Side
+
+from .config import ComplianceConfig
+from .context import AccountContext, MarketContext, reserve_required
+from .projection import ProjectedState, canonical_order, project, state_of
+from .rules import H7Liquidity, Rule, RuleContext, default_rules
+from .violations import GateDecision, Rejection, Repair, RuleKind, Violation
+
+
+def with_quantity(order: Order, quantity: int) -> Order:
+    """Copy of ``order`` with another (positive) quantity."""
+    if quantity <= 0:
+        raise ValueError("quantity must be > 0")
+    return order.model_copy(update={"quantity": quantity})
+
+
+class BatchEvaluator:
+    """Checks candidate batches for one client against a fixed ``before`` state. Pure."""
+
+    def __init__(
+        self,
+        before: ProjectedState,
+        client: Client,
+        market: MarketContext,
+        account: AccountContext,
+        config: ComplianceConfig,
+        rules: Sequence[Rule],
+        adv_used: Mapping[str, int],
+        forced: bool,
+    ) -> None:
+        self.before = before
+        self.client = client
+        self.market = market
+        self.config = config
+        self.rules = tuple(rules)
+        self.ctx = RuleContext(
+            market=market,
+            account=account,
+            config=config,
+            reserve=reserve_required(client, market.day, account, config),
+            adv_used=dict(adv_used),
+            forced=forced,
+        )
+
+    def project(self, orders: Iterable[Order]) -> ProjectedState:
+        """Projected state after ``orders`` (sells first)."""
+        return project(self.before, orders, self.market.state, self.config)
+
+    def violations(self, orders: Iterable[Order]) -> list[Violation]:
+        """Every violation the batch would cause (empty = the batch passes)."""
+        after = self.project(orders)
+        return [v for r in self.rules for v in r.check(self.before, after, self.client, self.ctx)]
+
+    def passes(self, orders: Iterable[Order]) -> bool:
+        """True iff the batch causes no violation (stops at the first failing rule)."""
+        after = self.project(orders)
+        return not any(r.check(self.before, after, self.client, self.ctx) for r in self.rules)
+
+
+def max_passing_quantity(evaluator: BatchEvaluator, prefix: Sequence[Order], order: Order) -> int:
+    """Largest q in [0, order.quantity] such that ``prefix + [order at q]`` passes.
+
+    Assumes ``prefix`` passes (q = 0) and that passing is a threshold in q (see module doc).
+    """
+    if evaluator.passes([*prefix, order]):
+        return order.quantity
+    lo, hi = 0, order.quantity  # lo passes, hi fails
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if evaluator.passes([*prefix, with_quantity(order, mid)]):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _gate_violation(rule_id: str, order: Order, reason: str) -> Violation:
+    return Violation(
+        rule_id=rule_id,
+        kind=RuleKind.GATE,
+        client_id=order.client_id,
+        reason=reason,
+        instrument_id=order.instrument_id,
+        key=order.instrument_id,
+        order_id=order.order_id,
+    )
+
+
+def _rejection_key(r: Rejection) -> tuple[str, str, str, int, str, int, str, bool, str]:
+    """A total order over *every* Order field, so rejections are listed independently of input
+    order even when a hostile batch repeats an order_id with otherwise-different orders."""
+    o = r.order
+    return (o.order_id, o.instrument_id, o.side.value, o.quantity, o.client_id, o.decision_day,
+            o.source, o.forced, o.reason)
+
+
+class ComplianceGate:
+    """Deterministic gate that projects, checks, repairs and approves order batches."""
+
+    def __init__(self, config: ComplianceConfig, rules: Sequence[Rule] | None = None) -> None:
+        self._config = config
+        self._rules: tuple[Rule, ...] = tuple(rules) if rules is not None else default_rules()
+        self._registry: dict[str, ApprovedOrder] = {}
+        self._approved_order_ids: set[str] = set()
+        self._adv_used: dict[int, dict[str, int]] = defaultdict(dict)
+        self._audit: list[GateDecision] = []
+        self._seq = 0
+
+    # --- public API -----------------------------------------------------------------------
+
+    @property
+    def rules(self) -> tuple[Rule, ...]:
+        """Rules applied, in evaluation order."""
+        return self._rules
+
+    def review(
+        self,
+        orders: Sequence[Order],
+        before: Portfolio,
+        client: Client,
+        market: MarketContext,
+        account: AccountContext | None = None,
+    ) -> GateDecision:
+        """Review an agent proposal. Orders with ``forced=True`` are rejected (G6)."""
+        return self._review(orders, before, client, market, account or AccountContext(), False)
+
+    def review_forced(
+        self,
+        orders: Sequence[Order],
+        before: Portfolio,
+        client: Client,
+        market: MarketContext,
+        account: AccountContext | None = None,
+    ) -> GateDecision:
+        """Review the monitor's corrective batch (orchestrator only). B5 is waived; every other
+        rule applies. Non-forced orders are rejected (G5)."""
+        return self._review(orders, before, client, market, account or AccountContext(), True)
+
+    def verify(self, approved: ApprovedOrder) -> bool:
+        """True iff this exact ApprovedOrder was issued by this gate (forged/altered -> False)."""
+        return self._registry.get(approved.approval_id) == approved
+
+    def lookup(self, approval_id: str) -> ApprovedOrder | None:
+        """The ApprovedOrder issued under ``approval_id``, if any."""
+        return self._registry.get(approval_id)
+
+    @property
+    def issued_count(self) -> int:
+        """Number of approvals issued so far."""
+        return len(self._registry)
+
+    @property
+    def audit_log(self) -> tuple[GateDecision, ...]:
+        """Every decision made, in order (append-only)."""
+        return tuple(self._audit)
+
+    def adv_used(self, day: int) -> dict[str, int]:
+        """Firm-wide approved volume per instrument on ``day``."""
+        return dict(self._adv_used.get(day, {}))
+
+    # --- internals ------------------------------------------------------------------------
+
+    def _structural_screen(
+        self, orders: Sequence[Order], client: Client, market: MarketContext, forced: bool
+    ) -> tuple[list[Order], list[Rejection]]:
+        day, assets = market.day, market.state.assets
+        id_counts = Counter(o.order_id for o in orders)
+        sides: dict[str, set[Side]] = defaultdict(set)
+        for o in orders:
+            sides[o.instrument_id].add(o.side)
+        ok: list[Order] = []
+        rejected: list[Rejection] = []
+        for o in orders:
+            v: list[Violation] = []
+            if o.client_id != client.client_id:
+                v.append(_gate_violation("G1", o, f"order for {o.client_id}, not {client.client_id}"))
+            if id_counts[o.order_id] > 1:
+                v.append(_gate_violation("G2", o, f"duplicate order_id {o.order_id} in batch"))
+            elif o.order_id in self._approved_order_ids:
+                v.append(_gate_violation("G2", o, f"order_id {o.order_id} already approved"))
+            if o.decision_day != day:
+                v.append(_gate_violation(
+                    "G3", o, f"decision_day {o.decision_day} != market day {day}"))
+            if len(sides[o.instrument_id]) > 1:
+                v.append(_gate_violation("G4", o, f"buy and sell of {o.instrument_id} in one batch"))
+            if forced and not o.forced:
+                v.append(_gate_violation("G5", o, "non-forced order in a forced review"))
+            if not forced and o.forced:
+                v.append(_gate_violation("G6", o, "forced flag not allowed from agents"))
+            if o.instrument_id not in assets:
+                v.append(Violation(
+                    rule_id="H1", kind=RuleKind.HARD, client_id=o.client_id,
+                    reason=f"unknown instrument {o.instrument_id}",
+                    instrument_id=o.instrument_id, key=o.instrument_id, order_id=o.order_id,
+                ))
+            if v:
+                rejected.append(Rejection(order=o, violations=tuple(v)))
+            else:
+                ok.append(o)
+        return ok, rejected
+
+    def _preclip(
+        self, orders: list[Order], before: ProjectedState, market: MarketContext
+    ) -> tuple[list[Order], list[Rejection], dict[str, list[Violation]]]:
+        used_today = self._adv_used.get(market.day, {})
+        held = dict(before.quantities)
+        consumed: dict[str, int] = defaultdict(int)
+        kept: list[Order] = []
+        rejected: list[Rejection] = []
+        notes: dict[str, list[Violation]] = defaultdict(list)
+        for o in orders:
+            iid, q = o.instrument_id, o.quantity
+            if o.side is Side.SELL and q > held.get(iid, 0):
+                avail = max(held.get(iid, 0), 0)
+                notes[o.order_id].append(Violation(
+                    rule_id="H3", kind=RuleKind.HARD, client_id=o.client_id, instrument_id=iid,
+                    key=iid, order_id=o.order_id,
+                    reason=f"sell of {q} {iid} exceeds holding {avail}; clipped",
+                ))
+                q = avail
+            cap = H7Liquidity.cap(market.state.assets[iid].avg_daily_volume, self._config)
+            remaining = max(cap - used_today.get(iid, 0) - consumed[iid], 0)
+            if q > remaining:
+                notes[o.order_id].append(Violation(
+                    rule_id="H7", kind=RuleKind.HARD, client_id=o.client_id, instrument_id=iid,
+                    key=iid, order_id=o.order_id,
+                    reason=f"{q} {iid} exceeds remaining firm ADV allowance {remaining}; clipped",
+                ))
+                q = remaining
+            if q <= 0:
+                rejected.append(Rejection(order=o, violations=tuple(notes.pop(o.order_id))))
+                continue
+            if o.side is Side.SELL:
+                held[iid] = held.get(iid, 0) - q
+            consumed[iid] += q
+            kept.append(o if q == o.quantity else with_quantity(o, q))
+        return kept, rejected, notes
+
+    def _review(
+        self,
+        orders: Sequence[Order],
+        before_portfolio: Portfolio,
+        client: Client,
+        market: MarketContext,
+        account: AccountContext,
+        forced: bool,
+    ) -> GateDecision:
+        if before_portfolio.client_id != client.client_id:
+            raise ValueError("portfolio and client do not match")
+        day = market.day
+        before = state_of(before_portfolio, market.state)
+        originals = {o.order_id: o for o in orders}
+
+        survivors, rejected = self._structural_screen(orders, client, market, forced)
+        candidates, clip_rejects, notes = self._preclip(canonical_order(survivors), before, market)
+        rejected.extend(clip_rejects)
+
+        evaluator = BatchEvaluator(
+            before, client, market, account, self._config, self._rules,
+            self._adv_used.get(day, {}), forced,
+        )
+        if evaluator.passes(candidates):
+            accepted = candidates
+        else:
+            accepted = []
+            for o in candidates:
+                if evaluator.passes([*accepted, o]):
+                    accepted.append(o)
+                    continue
+                found = evaluator.violations([*accepted, o])
+                q = max_passing_quantity(evaluator, accepted, o)
+                if q >= 1:
+                    notes[o.order_id].extend(found)
+                    accepted.append(with_quantity(o, q))
+                else:
+                    reasons = (*notes.pop(o.order_id, []), *found)
+                    rejected.append(Rejection(order=originals[o.order_id], violations=reasons))
+
+        final = evaluator.violations(accepted)
+        if final:  # pragma: no cover - would be a gate bug
+            raise AssertionError(f"gate approved a violating batch: {final}")
+
+        approved: list[ApprovedOrder] = []
+        repaired: list[Repair] = []
+        used = self._adv_used[day]
+        for o in accepted:
+            self._seq += 1
+            ao = ApprovedOrder(
+                order=Order.model_validate(o.model_dump()),
+                approval_id=f"APR-{day:04d}-{self._seq:06d}",
+                approved_day=day,
+            )
+            self._registry[ao.approval_id] = ao
+            self._approved_order_ids.add(o.order_id)
+            used[o.instrument_id] = used.get(o.instrument_id, 0) + o.quantity
+            approved.append(ao)
+            original = originals[o.order_id]
+            if o.quantity < original.quantity:
+                repaired.append(Repair(
+                    original=original, approved_quantity=o.quantity,
+                    violations=tuple(notes.get(o.order_id, ())),
+                ))
+
+        decision = GateDecision(
+            client_id=client.client_id,
+            day=day,
+            forced=forced,
+            approved=tuple(approved),
+            repaired=tuple(repaired),
+            rejected=tuple(sorted(rejected, key=_rejection_key)),
+        )
+        self._audit.append(decision)
+        return decision
+
+
+def approved_quantities(decision: GateDecision) -> dict[str, int]:
+    """Approved quantity per order_id (helper for reports and tests)."""
+    return {a.order.order_id: a.order.quantity for a in decision.approved}
