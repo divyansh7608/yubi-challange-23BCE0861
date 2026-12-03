@@ -28,6 +28,9 @@ class MarketContext:
 
     state: MarketState
     covariance: Covariance
+    lagged_covariance: Covariance | None = None
+    """The estimate as it was ``vol_trend.lag_days`` ago (data <= t; None if not configured or
+    too early). Used only by the corrective planner to anticipate a rising estimate."""
 
     def __post_init__(self) -> None:
         missing = set(self.state.assets) - set(self.covariance.ids)
@@ -47,7 +50,11 @@ class MarketContext:
         if history.day != state.day:
             raise ValueError(f"history ends on day {history.day}, state is day {state.day}")
         cov = estimate_covariance(history, state.assets, cfg.risk_model, cfg.days_per_year)
-        return cls(state=state, covariance=cov)
+        lagged = None
+        if cfg.vol_trend is not None and history.day >= cfg.vol_trend.lag_days:
+            lagged = estimate_covariance(history.upto(history.day - cfg.vol_trend.lag_days),
+                                         state.assets, cfg.risk_model, cfg.days_per_year)
+        return cls(state=state, covariance=cov, lagged_covariance=lagged)
 
 
 class AccountContext(BaseModel):

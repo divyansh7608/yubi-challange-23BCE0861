@@ -51,6 +51,20 @@ class RiskModelConfig(_Frozen):
         return self
 
 
+class VolTrendConfig(_Frozen):
+    """Trend-aware B4 cure target (monitor only; never changes what the gate accepts).
+
+    The trailing covariance estimate keeps rising while turbulent days enter its window, so a cure
+    aimed just under the ceiling with today's estimate is back over it tomorrow. The corrective
+    planner therefore aims ``extra`` lower, where
+    ``extra = min(max_extra_margin, sensitivity * max(0, vol_now / vol_lagged - 1))`` for the
+    account's current weights, with ``vol_lagged`` from the estimate of ``lag_days`` ago."""
+
+    lag_days: Annotated[int, Field(ge=1)]
+    sensitivity: Annotated[ConfigDecimal, Field(ge=0)]
+    max_extra_margin: Annotated[ConfigDecimal, Field(ge=0, lt=Decimal("0.5"))]
+
+
 class ExecutionCostConfig(_Frozen):
     """Estimated transaction costs (basis points of notional)."""
 
@@ -84,6 +98,8 @@ class ComplianceConfig(_Frozen):
     """IPS precedence: in ``review_forced`` only, a batch may worsen a B3 ``class:min`` measure
     if it strictly reduces the B4 measure and worsens nothing else (a *permitted deviation*)."""
     risk_model: RiskModelConfig
+    vol_trend: VolTrendConfig | None = None
+    """None = no trend adjustment (cure target ``ceiling * (1 - cure_margin)``)."""
     execution: ExecutionCostConfig
     concentration_exempt_sectors: frozenset[str] = frozenset()
     """Sectors exempt from B1/B2 (injected from ``clients:``)."""

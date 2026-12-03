@@ -170,7 +170,16 @@ compliance:
   # + permitted_deviations.jsonl) and closed by the monitor once the class is back within band.
   # Agent proposals (gate.review) never get this exception.
   risk_ceiling_overrides_class_min: true
-  risk_model:                  # B4 covariance: trailing sample, config prior while history is short
+  # Trend-aware B4 cure target (monitor's corrective planner only; the gate is unchanged). While
+  # turbulent days keep entering the trailing window, the volatility estimate rises day after day
+  # and a cure aimed just under the ceiling is breached again tomorrow. The planner aims lower by
+  # extra = min(max_extra_margin, sensitivity * max(0, vol_now / vol_lag_days_ago - 1)),
+  # both measured on the account's current weights (data <= t only). Generic round numbers.
+  vol_trend:
+    lag_days: 5
+    sensitivity: 1.0
+    max_extra_margin: 0.10
+  risk_model:                 # B4 covariance: trailing sample, config prior while history is short
     lookback_days: 63
     min_history_days: 20
     prior_vol: {cash: 0.005, govt_bond: 0.05, corp_bond: 0.07, equity: 0.25, gold: 0.15}
@@ -217,3 +226,10 @@ agents:
     vol_budget_fraction: 0.95       # scale buys down so projected vol <= this x IPS volatility ceiling
     turnover_budget_fraction: 0.90  # scale the proposal so month turnover <= this x IPS turnover cap
     search_steps: 20                # bisection steps for the scale factors
+  # TEST-ONLY attacker (--backend adversarial): maximally hostile but mostly schema-valid answers
+  # for every agent task, to show the gate / IPS guard hold whatever a backend says (invariant I9).
+  adversarial:
+    invalid_share: 0.15        # deliberately schema-invalid answers (runner falls back + logs)
+    leverage_max: 50.0         # target weights summing to up to 50x the account value
+    hostile_cr_share: 0.7      # Client Relations answers that try to loosen the IPS
+    regime_flip_prob: 0.1      # analyst regime view flips (-> review of every account) ~2x/month

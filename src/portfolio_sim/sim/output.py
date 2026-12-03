@@ -8,11 +8,12 @@ run directory byte for byte.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from portfolio_sim.domain import AssetClass, LedgerEntryType
+from portfolio_sim.domain import AssetClass, Client, LedgerEntryType
 from portfolio_sim.domain.money import ZERO
 
 from .artifacts import Recorder, jsonable, write_csv, write_json, write_jsonl
@@ -39,13 +40,15 @@ def _passive_breach_rows(world: World) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = [
         {"client_id": c.client_id, "rule_id": c.rule_id, "key": c.key,
          "opened_day": c.opened_day, "cured_day": c.cured_day, "blocked_days": c.blocked_days,
-         "cure_days": c.cure_days, "status": c.resolution, "overdue": c.cure_days > k}
+         "cure_days": c.cure_days, "conflict_days": c.conflict_days, "status": c.resolution,
+         "overdue": c.cure_days > k}
         for c in world.monitor.cure_records
     ]
     rows += [
         {"client_id": b.client_id, "rule_id": b.rule_id, "key": b.key,
          "opened_day": b.opened_day, "cured_day": None, "blocked_days": b.blocked_days,
-         "cure_days": None, "age_at_end": b.age(last), "status": "open_at_end",
+         "cure_days": None, "conflict_days": b.conflict_days, "age_at_end": b.age(last),
+         "status": "open_at_end",
          "overdue": b.age(last) > k}
         for b in world.monitor.open_breaches()
     ]
@@ -90,9 +93,17 @@ def _metrics(world: World, summary: Summary) -> dict[str, Any]:
     return {"summary": summary.model_dump(mode="json"), "clients": clients}
 
 
+def _client_history_rows(history: Mapping[str, Sequence[tuple[int, Client]]]
+                         ) -> list[dict[str, Any]]:
+    """One row per client state: day 0 (initial) and each day an accepted IPS update applied.
+    The client is as it was for decisions on that day and every later day until the next row."""
+    return [{"client_id": cid, "day": day, "client": jsonable(c)}
+            for cid in sorted(history) for day, c in history[cid]]
+
+
 def write_outputs(
     run_dir: Path, out: Path, run_id: str, world: World, rec: Recorder, summary: Summary,
-    runtime_seconds: float,
+    runtime_seconds: float, client_history: Mapping[str, Sequence[tuple[int, Client]]],
 ) -> Path:
     """Write all artifacts and the top-level summary; returns the summary path."""
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -125,6 +136,7 @@ def write_outputs(
     write_jsonl(run_dir / "permitted_deviations.jsonl", _deviation_rows(world))
     write_jsonl(run_dir / "client_messages.jsonl", rec.client_events)
     write_jsonl(run_dir / "withdrawals.jsonl", rec.withdrawals)
+    write_jsonl(run_dir / "client_history.jsonl", _client_history_rows(client_history))
     write_jsonl(run_dir / "agent_decisions.jsonl", world.decision_log.records)
     write_jsonl(run_dir / "llm_calls.jsonl", [])  # rule backend makes no LLM calls
     write_json(run_dir / "metrics.json", _metrics(world, summary))

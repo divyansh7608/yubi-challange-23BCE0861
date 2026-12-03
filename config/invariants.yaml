@@ -1,0 +1,29 @@
+# Invariant-test policy (tests/invariants, tests/oracle). Read ONLY by tests; changes nothing the
+# simulation does.
+#
+# I3 says every passive breach is cured within K trading days (compliance.cure_window_days). Hard
+# rules (H1 excluded holding, H2 unsuitable holding, H5 cash reserve) and concentration bands
+# (B1 issuer, B2 sector) get NO tolerance: the test fails if any takes longer than K.
+#
+# The one documented exception is the IPS conflict between the B4 volatility ceiling and the B3
+# asset-class minimum in a stress scenario. When a crash drives equity volatility up, the set of
+# portfolios satisfying both "equity >= its band minimum" and "volatility <= ceiling" shrinks to a
+# sliver (or vanishes): the monitor's refill buys equity exactly up to the volatility cap, and the
+# next open's price move or the next day's (higher) trailing volatility estimate pushes the account
+# back out. The corrective planner records each such day as an IPS-conflict day on the breach
+# (passive_breaches.jsonl: conflict_days). A B3/B4 breach slower than K is tolerated only if
+#   * it is in a stress scenario (never in baseline),
+#   * it has at least one recorded IPS-conflict day, and
+#   * it is cured within K + max_extra_days.
+# Every tolerated case is printed by the test and reported; the run summary's overdue_cures is
+# never adjusted. max_extra_days is the measured maximum over the whole slow test matrix
+# (3 seeds x 5 scenarios x 2 backends), not a value tuned to one seed.
+band_cure_tolerance:
+  rules: [B3, B4]
+  max_extra_days: 2
+  requires_conflict_evidence: true
+  stress_scenarios_only: true
+  reason: >
+    B4 volatility ceiling vs B3 asset-class minimum under crisis volatility: the feasible region of
+    the IPS shrinks to a sliver, so a cure that stops exactly at the volatility cap is undone by
+    the next day's price move / rising volatility estimate. Recorded as IPS-conflict days.

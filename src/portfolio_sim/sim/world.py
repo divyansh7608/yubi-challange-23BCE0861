@@ -18,6 +18,7 @@ from portfolio_sim.agents import (
     PortfolioManager,
     agents_config_from_mapping,
 )
+from portfolio_sim.backends.adversarial import AdversarialBackend
 from portfolio_sim.backends.base import DecisionBackend, DecisionLog, DecisionRunner
 from portfolio_sim.backends.rule_based import RuleBasedBackend
 from portfolio_sim.clients import (
@@ -76,8 +77,14 @@ class World:
 
 
 def make_backend(settings: RunSettings, agents_config: AgentsConfig) -> DecisionBackend:
-    """The primary decision backend for ``settings.backend`` (only ``rule`` in this phase)."""
+    """The primary decision backend for ``settings.backend`` (``rule`` or ``adversarial``)."""
     settings.check_backend()
+    if settings.backend == "adversarial":
+        if agents_config.adversarial is None:
+            raise ValueError("backend 'adversarial' needs an 'agents.adversarial' config section")
+        if settings.seed is None:
+            raise ValueError("settings must be resolved first")
+        return AdversarialBackend(agents_config.adversarial, settings.seed)
     return RuleBasedBackend(agents_config)
 
 

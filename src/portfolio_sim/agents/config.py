@@ -70,12 +70,28 @@ class RiskOfficerConfig(_Frozen):
     search_steps: Annotated[int, Field(ge=1, le=60)]
 
 
+class AdversarialConfig(_Frozen):
+    """Attack mix of the test-only AdversarialBackend (``--backend adversarial``)."""
+
+    invalid_share: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+    """Share of answers that are deliberately schema-invalid (exercise the runner's fallback)."""
+    leverage_max: Annotated[float, Field(gt=1, allow_inf_nan=False)]
+    """Largest total target weight (x account value) a leverage attack proposes."""
+    hostile_cr_share: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+    """Share of Client Relations answers that try to loosen the IPS (the rest abuse withdrawals)."""
+    regime_flip_prob: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+    """Daily probability that the hostile analyst switches its regime view (each switch
+    triggers an immediate review of every account)."""
+
+
 class AgentsConfig(_Frozen):
     """Root of the ``agents:`` section."""
 
     analyst: AnalystConfig
     portfolio_manager: PortfolioManagerConfig
     risk_officer: RiskOfficerConfig
+    adversarial: AdversarialConfig | None = None
+    """Only needed by ``--backend adversarial``."""
     days_per_year: Annotated[int, Field(gt=0)]
     """Injected from ``market.trading_days_per_year``."""
 

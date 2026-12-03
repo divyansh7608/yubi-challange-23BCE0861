@@ -72,9 +72,10 @@ def test_file_digest_ignores_line_endings(tmp_path: Path) -> None:
     assert file_digest(tmp_path / "a") == file_digest(tmp_path / "b")
 
 
-def test_only_rule_backend_available() -> None:
+def test_rule_and_adversarial_backends_available() -> None:
     resolved(backend="rule").check_backend()
-    for b in ("llm", "replay", "adversarial"):
+    resolved(backend="adversarial").check_backend()
+    for b in ("llm", "replay"):
         with pytest.raises(BackendUnavailable):
             resolved(backend=b).check_backend()
 

@@ -9,14 +9,12 @@ projection or weight helpers, so a bug there cannot hide itself.
 
 from __future__ import annotations
 
-import math
 import random
 from collections import defaultdict
 from dataclasses import dataclass
-from decimal import ROUND_FLOOR, Decimal
+from decimal import Decimal
 from typing import Any
 
-import numpy as np
 import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
@@ -33,7 +31,6 @@ from portfolio_sim.compliance import (
     with_quantity,
 )
 from portfolio_sim.domain import (
-    AssetClass,
     AssetStatus,
     Client,
     LiquidityNeed,
@@ -43,6 +40,7 @@ from portfolio_sim.domain import (
     Side,
     to_money,
 )
+from tests.oracle.rules import Cov, Situation, batch_violations
 from tests.unit.compliance_factories import (
     BASE_HOLDINGS,
     CID,
@@ -220,141 +218,24 @@ def fresh_gate(w: World) -> tuple[ComplianceGate, dict[str, int]]:
     return gate, gate.adv_used(DAY)
 
 
-# --- independent oracle ---------------------------------------------------------------------
+# --- independent oracle (shared implementation: tests/oracle/rules.py) -----------------------
 
 
 def oracle_violations(
     w: World, approved: list[Order], adv_before: dict[str, int], forced: bool,
     permitted: list[str] | None = None,
 ) -> list[str]:
-    """Every rule broken by applying ``approved`` to ``w.portfolio`` (empty = compliant).
-
-    IPS precedence policy (forced only, config flag on, account in B4 breach): B3 ``class:min``
-    worsenings are allowed iff they are the only problems and B4 strictly falls; they are then
-    appended to ``permitted`` instead of being reported."""
-    cfg, client, ips = ccfg(), w.client, w.client.ips
-    state = w.market.state
-    assets, close = state.assets, state.close
-    out: list[str] = []
-
-    ids = [o.order_id for o in approved]
-    if len(set(ids)) != len(ids):
-        out.append("dup order id")
-    sides: dict[str, set[Side]] = defaultdict(set)
-    delta: dict[str, int] = defaultdict(int)
-    for o in approved:
-        if o.client_id != client.client_id or o.decision_day != DAY or o.forced != forced:
-            out.append(f"structural {o.order_id}")
-        if o.instrument_id not in assets:
-            out.append(f"unknown {o.instrument_id}")
-            continue
-        sides[o.instrument_id].add(o.side)
-        delta[o.instrument_id] += o.quantity if o.side is Side.BUY else -o.quantity
-    out += [f"both sides {i}" for i, s in sides.items() if len(s) > 1]
-
-    for iid, d in delta.items():
-        a = assets[iid]
-        if d > 0:
-            if iid in ips.excluded_instruments or a.sector in ips.excluded_sectors:
-                out.append(f"H1 {iid}")
-            if a.risk_score > client.max_risk_score:
-                out.append(f"H2 {iid}")
-            if a.status is not AssetStatus.ACTIVE:
-                out.append(f"H6 buy {iid}")
-        if d != 0 and a.status is AssetStatus.SUSPENDED:
-            out.append(f"H6 suspended {iid}")
-        cap = int((cfg.adv_max_fraction * a.avg_daily_volume).to_integral_value(ROUND_FLOOR))
-        if abs(d) + adv_before.get(iid, 0) > cap:
-            out.append(f"H7 {iid}")
-
-    qty_before = {i: h.quantity for i, h in w.portfolio.holdings.items()}
-    qty_after = dict(qty_before)
-    for iid, d in delta.items():
-        qty_after[iid] = qty_after.get(iid, 0) + d
-    out += [f"H3 {i}" for i, q in qty_after.items() if q < 0]
-
-    cash = w.portfolio.cash
-    rate = cfg.execution.cost_bps + cfg.execution.slippage_bps
-    for o in approved:
-        if o.instrument_id not in close:
-            continue
-        mult = 1 - cfg.price_buffer if o.side is Side.SELL else 1 + cfg.price_buffer
-        notional = to_money(close[o.instrument_id] * mult * o.quantity)
-        cost = to_money(notional * rate / 10000)
-        cash += (notional - cost) if o.side is Side.SELL else -(notional + cost)
-    if cash < 0:
-        out.append("H4")
-    horizon = range(DAY, DAY + cfg.reserve_horizon_days + 1)
-    reserve = sum((n.amount for n in ips.liquidity_needs if n.day in horizon), D(0)) + sum(
-        (n.amount for n in w.account.pending_withdrawals if n.day in horizon), D(0))
-    if cash < reserve and cash < w.portfolio.cash:
-        out.append("H5")
-
-    def measures(qty: dict[str, int], vcash: Decimal) -> dict[str, Decimal]:
-        values = {i: close[i] * q for i, q in qty.items() if q != 0}
-        total = vcash + sum(values.values(), D(0))
-        m: dict[str, Decimal] = {}
-        if total > 0:
-            by_issuer: dict[str, Decimal] = defaultdict(lambda: D(0))
-            by_sector: dict[str, Decimal] = defaultdict(lambda: D(0))
-            for i, v in values.items():
-                if assets[i].sector not in cfg.concentration_exempt_sectors:
-                    by_issuer[assets[i].issuer] += v
-                    by_sector[assets[i].sector] += v
-            for k, v in by_issuer.items():
-                m[f"B1 {k}"] = max(D(0), v / total - ips.max_issuer_weight)
-            for k, v in by_sector.items():
-                m[f"B2 {k}"] = max(D(0), v / total - ips.max_sector_weight)
-            vol = math.sqrt(max(0.0, _quad(values, total, w.market.covariance)))
-            m["B4"] = max(D(0), D(repr(vol)) - ips.max_portfolio_volatility)
-        earmark = min(reserve, max(vcash, D(0)))
-        investable = total - earmark
-        if investable > 0:
-            per_class = {c: D(0) for c in AssetClass}
-            per_class[AssetClass.CASH] = vcash - earmark
-            for i, v in values.items():
-                per_class[assets[i].asset_class] += v
-            for c, v in per_class.items():
-                wgt = v / investable
-                m[f"B3 {c}:max"] = max(D(0), wgt - ips.bands[c].max)
-                m[f"B3 {c}:min"] = max(D(0), ips.bands[c].min - wgt)
-        return m
-
-    vcash_after = w.portfolio.cash - sum(
-        (close[i] * d for i, d in delta.items()), D(0))
-    mb, ma = measures(qty_before, w.portfolio.cash), measures(qty_after, vcash_after)
-    worsened = []
-    for k in sorted(set(mb) | set(ma)):
-        tol = cfg.vol_tolerance + D("1e-12") if k == "B4" else D("1e-24")
-        if ma.get(k, D(0)) > mb.get(k, D(0)) + tol:
-            worsened.append(k)
-    b4_before, b4_after = mb.get("B4", D(0)), ma.get("B4", D(0))
-    if (forced and cfg.risk_ceiling_overrides_class_min and worsened and not out
-            and all(k.startswith("B3 ") and k.endswith(":min") for k in worsened)
-            and b4_before > cfg.vol_tolerance
-            and b4_after < b4_before - cfg.vol_tolerance + D("1e-12")):
-        if permitted is not None:
-            permitted.extend(worsened)
-        worsened = []
-    out += [f"worsened {k}" for k in worsened]
-
-    if not forced:
-        buys = sum((close[i] * d for i, d in delta.items() if d > 0), D(0))
-        sells = sum((close[i] * -d for i, d in delta.items() if d < 0), D(0))
-        acct = w.account
-        t_before = min(acct.month_buy_notional, acct.month_sell_notional)
-        t_after = min(acct.month_buy_notional + buys, acct.month_sell_notional + sells)
-        total = w.portfolio.cash + sum((close[i] * q for i, q in qty_before.items()), D(0))
-        if t_after > t_before and (total <= 0 or t_after / total > ips.max_monthly_turnover):
-            out.append("B5")
-    return out
-
-
-def _quad(values: dict[str, Decimal], total: Decimal, cov: Covariance) -> float:
-    ids = list(values)
-    wv = np.array([float(values[i] / total) for i in ids])
-    idx = [cov.index(i) for i in ids]
-    return float(wv @ cov.matrix[np.ix_(idx, idx)] @ wv) if ids else 0.0
+    """Every rule broken by applying ``approved`` to ``w.portfolio`` (empty = compliant); see
+    :func:`tests.oracle.rules.batch_violations`."""
+    m = w.market
+    s = Situation(
+        cfg=ccfg(), client=w.client, day=DAY, assets=m.state.assets, close=m.state.close,
+        cov=Cov(ids=m.covariance.ids, matrix=m.covariance.matrix),
+        qty={i: h.quantity for i, h in w.portfolio.holdings.items()}, cash=w.portfolio.cash,
+        month_buy=w.account.month_buy_notional, month_sell=w.account.month_sell_notional,
+        pending=w.account.pending_withdrawals,
+    )
+    return batch_violations(s, approved, adv_before, forced, permitted)
 
 
 def _check_decision(w: World, orders: list[Order], d: GateDecision, gate: ComplianceGate,

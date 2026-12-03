@@ -15,16 +15,33 @@ order per instrument (so G4 "both sides" can never trigger):
 3. **B1/B2** (issuer/sector over the limit): sell the excess down to ``limit - cure_margin``,
    largest position first; reinvest in the same class, avoiding that issuer/sector.
 4. **B3**: class over max -> sell the excess pro-rata (or, for CASH, spend it) and allocate to
-   classes below target. Class under min -> buy eligible instruments in that class, funded by cash
-   above the cash target, then by classes above target. Under the IPS precedence policy
-   (``risk_ceiling_overrides_class_min``) the refill stops where volatility would exceed
-   ``max(ceiling * (1 - cure_margin), current vol)``: the risk ceiling wins.
+   classes below target (skipped if that would push volatility over
+   ``max(ceiling * (1 - cure_margin), current vol)``). Whatever would still leave cash over its
+   band goes into the least volatile classes, up to their band maximum.
+   A cash-class excess held in a liquid fund is redeemed first. Class under min -> buy eligible
+   instruments in that class, funded by cash above the cash target, then by classes above target;
+   if their issuers' room is used up by holdings in other classes, those are swapped to other
+   issuers first. Under the IPS precedence policy
+   (``risk_ceiling_overrides_class_min``) the refill stops where volatility would exceed that same
+   limit: the risk ceiling wins. Before capping, it makes room by rotating within classes to less
+   volatile instruments; a capped refill is recorded in :attr:`CorrectivePlanner.conflicts`.
+5. **B4** (volatility over the ceiling): shift a fraction of the highest-volatility class into the
+   lowest-volatility classes with room (CASH included: proceeds kept as cash up to its band max),
+   choosing the smallest fraction on a fixed grid that reaches the target
+   ``ceiling * (1 - cure_margin - trend margin)`` (best effort = the largest fraction). The trend
+   margin (``compliance.vol_trend``) grows with the recent rise of the volatility estimate. The
+   shift first stays above the source class's band minimum; under the precedence policy it may
+   continue below it (the gate records a permitted deviation), but only if B4 is breached before
+   any planned trade — the same condition the gate applies.
 5. **B4** (volatility over the ceiling): shift a fraction of the highest-volatility class into the
    lowest-volatility classes with room (CASH included: proceeds kept as cash up to its band max),
    choosing the smallest fraction on a fixed grid that reaches ``ceiling * (1 - cure_margin)``
    (best effort = the largest fraction). The shift first stays above the source class's band
    minimum; under the precedence policy it may continue below it (the gate records a permitted
    deviation), so a B4 breach can be cured fully.
+
+Before conversion to orders, buys are scaled down if the gate's cash projection (price buffer and
+costs) would otherwise take raw cash below the reserve.
 
 Buys pick eligible instruments (ACTIVE, risk_score within the client's ceiling, not excluded)
 sorted by (risk_score, current issuer weight, id) and stay within issuer/sector/class headroom.
@@ -121,6 +138,17 @@ class CorrectivePlanner:
         self.exempt = ctx.config.concentration_exempt_sectors
         self.held_qty = dict(state.quantities)
         self.w = _Working(state.valuation.cash, state.valuation.values)
+        self.start_cash = state.valuation.cash
+        self.starts_over_ceiling = (
+            from_float(self._volatility(self.w)) > self.ips.max_portfolio_volatility)
+        """Is B4 breached before any planned trade? Only then may a cure use the IPS precedence
+        (go below a class minimum): the gate permits that deviation only for a batch that reduces
+        an actual B4 breach."""
+        self.trend_margin = self._trend_margin()
+        self.conflicts: set[tuple[str, str]] = set()
+        """``(rule_id, key)`` of breaches whose cure today was limited by the IPS itself (a
+        class-minimum refill capped by the volatility ceiling; a volatility cure that cannot reach
+        ``ceiling * (1 - cure_margin)`` within the bands). Reporting only."""
 
     # --- eligibility & headroom -----------------------------------------------------------
 
@@ -290,12 +318,14 @@ class CorrectivePlanner:
                 continue
             why = f"B3 {cls} over max"
             excess = (weights[cls] - (bands[cls].max - self.margin)) * self._investable(w)
-            if cls is AssetClass.CASH:
-                self._allocate_underweight(w, excess, why)
-            else:
-                members = [i for i in w.values if self.assets[i].asset_class is cls]
-                sold = self._sell_pro_rata(w, members, excess, why)
-                self._allocate_underweight(w, sold, why, exclude=frozenset({cls}))
+            limit = max(self._vol_target(), self._volatility(w))
+            members = [i for i in w.values if self.assets[i].asset_class is cls]
+            if cls is not AssetClass.CASH:
+                excess = self._sell_pro_rata(w, members, excess, why)
+            else:  # part of the cash class may sit in a liquid fund: redeem what is missing
+                free = max(ZERO, w.cash - earmarked_amount(w.valuation(), self.ctx.reserve))
+                self._sell_pro_rata(w, members, excess - free, why)
+            self._redeploy(w, cls, excess, why, limit)
         for cls in AssetClass:
             weights = self._class_weights(w)
             if not weights or weights[cls] >= bands[cls].min:
@@ -312,17 +342,51 @@ class CorrectivePlanner:
             if self._volatility(full) <= limit:
                 w.assign(full)
                 continue
+            # Make room first: rotate within classes to their least volatile eligible instruments
+            # (class weights, hence B3, unchanged), then refill on top of that if it helped.
+            base = w
+            roomy = self._rotate(w, ONE)
+            if self._volatility(roomy) < self._volatility(w):
+                base = roomy
+                full = roomy.copy()
+                self._raise_class(full, cls, ONE)
+                if self._volatility(full) <= limit:
+                    w.assign(full)
+                    continue
             lo, hi, best = ZERO, ONE, None
             for _ in range(_SCALE_STEPS):
                 mid = (lo + hi) / 2
-                trial = w.copy()
+                trial = base.copy()
                 self._raise_class(trial, cls, mid)
                 if self._volatility(trial) <= limit:
                     lo, best = mid, trial
                 else:
                     hi = mid
+            self.conflicts.add(("B3", f"{cls}:min"))
             if best is not None:
                 w.assign(best)
+            elif base is not w:
+                w.assign(base)
+
+    def _redeploy(
+        self, w: _Working, cls: AssetClass, amount: Decimal, why: str, limit: float
+    ) -> None:
+        """Invest the proceeds of a class-over-max cure without creating a volatility breach:
+        first into the underweight classes (up to target) if volatility stays <= ``limit``; then
+        whatever would still leave cash over its band goes into the least volatile classes, up to
+        their band maximum (a class between target and maximum still has room)."""
+        trial = w.copy()
+        spent = self._allocate_underweight(trial, amount, why, exclude=frozenset({cls}))
+        if self._volatility(trial) <= limit:
+            w.assign(trial)
+            amount -= spent
+        cash_cap = (self.ips.bands[AssetClass.CASH].max - self.margin) * self._investable(w)
+        amount = max(ZERO, min(amount, self._class_value(w, AssetClass.CASH) - cash_cap))
+        order = list(AssetClass).index
+        buy_var = {c: v for c in AssetClass if c is not cls and c is not AssetClass.CASH
+                   and (v := self._buy_var(c)) is not None}
+        for sink in sorted(buy_var, key=lambda c: (buy_var[c], order(c))):
+            amount -= self._buy_into_class(w, sink, amount, why)
 
     def _raise_class(self, w: _Working, cls: AssetClass, scale: Decimal) -> None:
         """Buy ``scale`` x the deficit of a class below its minimum (+ margin), funded by cash
@@ -345,13 +409,73 @@ class CorrectivePlanner:
                 continue
             members = [i for i in w.values if self.assets[i].asset_class is donor]
             need -= self._sell_pro_rata(w, members, min(need, over), why)
-        self._buy_into_class(w, cls, deficit, why)
+        short = deficit - self._buy_into_class(w, cls, deficit, why)
+        if short > ONE:
+            self._buy_after_making_room(w, cls, short, why)
+
+    def _buy_after_making_room(
+        self, w: _Working, cls: AssetClass, amount: Decimal, why: str
+    ) -> None:
+        """When the eligible instruments of ``cls`` have no issuer / sector headroom left because
+        the same issuer is held in *other* classes (e.g. its shares use up the room its bond
+        needs), swap those holdings into other issuers of their own class (class weights
+        unchanged), then buy."""
+        candidates = sorted(
+            (a for a in self.assets.values() if a.asset_class is cls and self._eligible_buy(a)
+             and a.sector not in self.exempt),
+            key=lambda a: (a.risk_score, a.id),
+        )
+        for a in candidates:
+            if amount <= ONE:
+                return
+            blockers = sorted(
+                (i for i in w.values if self.assets[i].issuer == a.issuer and self._tradable(i)
+                 and self.assets[i].asset_class is not cls),
+                key=lambda i: (-w.values[i], i),
+            )
+            for iid in blockers:
+                missing = min(amount, w.cash) - self._headroom(w, a)
+                if missing <= ZERO:
+                    break
+                other = self.assets[iid].asset_class
+                trial = w.copy()
+                sold = trial.sell(iid, missing, why)
+                placed = self._buy_into_class(trial, other, sold, why, skip_issuer=a.issuer)
+                if sold - placed > ONE:  # swap only what other issuers can absorb
+                    trial = w.copy()
+                    sold = trial.sell(iid, placed, why)
+                    self._buy_into_class(trial, other, sold, why, skip_issuer=a.issuer)
+                w.assign(trial)
+            amount -= w.buy(a.id, min(amount, self._headroom(w, a)), why)
 
     def _volatility(self, w: _Working) -> float:
         return portfolio_volatility(instrument_weights(w.valuation()), self.ctx.market.covariance)
 
-    def _vol_target(self) -> float:
-        return float(self.ips.max_portfolio_volatility * (ONE - self.margin))
+    def _vol_target(self, anticipate: bool = False) -> float:
+        """``ceiling * (1 - cure_margin)``; with ``anticipate`` (the B4 cure) also minus the
+        trend margin. The class-minimum refill cap does not anticipate: lowering it would stop
+        the refill while volatility is still under the ceiling and prolong the B3 breach."""
+        extra = self.trend_margin if anticipate else ZERO
+        return float(self.ips.max_portfolio_volatility * (ONE - self.margin - extra))
+
+    def _trend_margin(self) -> Decimal:
+        """Extra cure margin anticipating a rising volatility estimate (see
+        :class:`~portfolio_sim.compliance.config.VolTrendConfig`), fixed for the whole plan from
+        the account's starting weights. 0 without config, without a lagged estimate, or while
+        either estimate is still the prior (a prior-to-sample switch is not a trend)."""
+        cfg = self.ctx.config.vol_trend
+        market = self.ctx.market
+        lagged = market.lagged_covariance
+        if (cfg is None or lagged is None or lagged.source != "sample"
+                or market.covariance.source != "sample"):
+            return ZERO
+        weights = instrument_weights(self.w.valuation())
+        now = portfolio_volatility(weights, market.covariance)
+        before = portfolio_volatility(weights, lagged)
+        if before <= 0.0 or now <= before:
+            return ZERO
+        rise = from_float(now / before - 1.0)
+        return min(cfg.max_extra_margin, cfg.sensitivity * rise)
 
     def _held_var(self, w: _Working, c: AssetClass) -> float | None:
         """Value-weighted variance of the tradable positions held in class ``c`` (None: none)."""
@@ -411,9 +535,9 @@ class CorrectivePlanner:
             return self._shift(base, source, sinks, f * value, why)
 
         stages: list[Callable[[_Working, Decimal], _Working]] = [in_band, self._rotate]
-        if self.ctx.config.risk_ceiling_overrides_class_min:
+        if self.ctx.config.risk_ceiling_overrides_class_min and self.starts_over_ceiling:
             stages.append(below_min)
-        target = self._vol_target()
+        target = self._vol_target(anticipate=True)
         base = self.w
         best, best_vol = self.w, start_vol  # best effort: never worse than doing nothing
         for stage in stages:
@@ -422,11 +546,17 @@ class CorrectivePlanner:
                 vol = self._volatility(trial)
                 if vol <= target:
                     self.w = trial
+                    self._note_b4_conflict(vol)
                     return
                 if vol < best_vol:
                     best, best_vol = trial, vol
             base = trial  # f = 1: the fullest version of this stage
         self.w = best
+        self._note_b4_conflict(best_vol)
+
+    def _note_b4_conflict(self, vol: float) -> None:
+        if vol > self._vol_target():  # not even the plain target is reachable within the bands
+            self.conflicts.add(("B4", "portfolio"))
 
     def _rotate(self, base: _Working, frac: Decimal) -> _Working:
         """Within each held class (most volatile first), sell ``frac`` of every position more
@@ -503,14 +633,37 @@ class CorrectivePlanner:
         return self.w
 
 
+def _affordable(planner: CorrectivePlanner, delta: Mapping[str, Decimal]) -> dict[str, Decimal]:
+    """Value moves with the buys scaled down, if needed, so that the gate's cash projection
+    (sells at ``close * (1 - buffer)``, buys at ``close * (1 + buffer)``, plus costs) does not
+    take raw cash below the reserve (or below today's cash, if that is already lower)."""
+    cfg = planner.ctx.config
+    cost = cfg.execution.total_bps / BPS_DIVISOR
+    sells = sum((-v for v in delta.values() if v < ZERO), ZERO)
+    buys = sum((v for v in delta.values() if v > ZERO), ZERO)
+    floor = min(planner.start_cash, planner.ctx.reserve)
+    available = planner.start_cash - floor + sells * (ONE - cfg.price_buffer) * (ONE - cost)
+    needed = buys * (ONE + cfg.price_buffer) * (ONE + cost)
+    if needed <= available:
+        return dict(delta)
+    scale = max(ZERO, available) / needed
+    return {i: v * scale if v > ZERO else v for i, v in delta.items()}
+
+
 def corrective_orders(state: ProjectedState, client: Client, ctx: RuleContext) -> list[Order]:
     """Forced orders (``source="monitor"``) that move the portfolio toward compliance."""
+    return plan_corrective(state, client, ctx)[0]
+
+
+def plan_corrective(
+    state: ProjectedState, client: Client, ctx: RuleContext
+) -> tuple[list[Order], frozenset[tuple[str, str]]]:
+    """Forced orders plus the planner's IPS-conflict keys (see ``CorrectivePlanner.conflicts``)."""
     planner = CorrectivePlanner(state, client, ctx)
     w = planner.plan()
     day = ctx.market.day
     orders: list[Order] = []
-    for iid in sorted(w.delta):
-        dv = w.delta[iid]
+    for iid, dv in sorted(_affordable(planner, w.delta).items()):
         price = planner.prices[iid]
         if dv < ZERO:
             qty = int((-dv / price).to_integral_value(rounding=ROUND_CEILING))
@@ -532,4 +685,4 @@ def corrective_orders(state: ProjectedState, client: Client, ctx: RuleContext) -
             forced=True,
             reason="; ".join(dict.fromkeys(w.reasons[iid])),
         ))
-    return orders
+    return orders, frozenset(planner.conflicts)

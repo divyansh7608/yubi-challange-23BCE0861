@@ -77,6 +77,13 @@ class PriceHistory:
         rel = self.close[:, cols] / self.close[0, cols]
         return base * rel.mean(axis=1)
 
+    def upto(self, day: int) -> PriceHistory:
+        """The history truncated to days ``0..day`` (``0 <= day <= self.day``): an earlier view."""
+        if not 0 <= day <= self.day:
+            raise IndexError(f"day {day} outside [0, {self.day}]")
+        return PriceHistory(day=day, instrument_ids=self.instrument_ids,
+                            open=self.open[: day + 1], close=self.close[: day + 1])
+
 
 def _readonly(a: np.ndarray) -> np.ndarray:
     out = np.array(a, copy=True)

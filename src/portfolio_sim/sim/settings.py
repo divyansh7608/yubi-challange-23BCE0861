@@ -22,8 +22,8 @@ from portfolio_sim.config_io import load_yaml
 
 Backend = Literal["rule", "llm", "replay", "adversarial"]
 BACKENDS: tuple[str, ...] = ("rule", "llm", "replay", "adversarial")
-AVAILABLE_BACKENDS: frozenset[str] = frozenset({"rule"})
-"""Backends implemented so far (llm/replay land in Phase 10, adversarial in Phase 9)."""
+AVAILABLE_BACKENDS: frozenset[str] = frozenset({"rule", "adversarial"})
+"""Backends implemented so far (llm/replay land in Phase 10)."""
 
 RUN_ID_LENGTH = 12
 
@@ -84,8 +84,8 @@ class RunSettings(BaseModel):
         """Raise :class:`BackendUnavailable` unless the backend exists in this build."""
         if self.backend not in AVAILABLE_BACKENDS:
             raise BackendUnavailable(
-                f"backend {self.backend!r} is not available yet (rule is; adversarial arrives "
-                "in Phase 9, llm and replay in Phase 10)"
+                f"backend {self.backend!r} is not available yet (rule and adversarial are; "
+                "llm and replay arrive in Phase 10)"
             )
 
     def public_dict(self) -> dict[str, Any]:

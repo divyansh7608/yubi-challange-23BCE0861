@@ -143,3 +143,41 @@ Running log of mistakes made by Claude Code during development: what it did wron
   - Writing that test also showed that my `universe.yaml` comment claimed "≥ 2.5x headroom" when BBB has 2.47×.
 - How I noticed: First runs of the new tests (`{'cash:min'} == set()`, `('B3', 'govt_bond:max')`, `AttributeError`, `assert 0.1*50 >= 2*3`).
 - Fix: The assertions now target the key under test. The fixture moves the extra value into AAA bonds instead of G-secs. The universe test iterates `universe().instruments`, and the measured per-tier demands are used. The yaml comment now states the true minimum headroom (≥ 2.4×) and the per-tier demand figures.
+
+## 2026-12-04 – Phase 9 – Class-over-max cure planned a deviation the gate had to refuse
+- What the AI did wrong: A planner bug from Phases 5 / 8.1. When a class was over its maximum, `CorrectivePlanner` reinvested the proceeds in the most underweight class, even if that was equity and pushed *planned* volatility over the ceiling. The B4 stage then "cured" its own plan by selling equity below its band minimum. The gate permits that only when B4 is actually breached, so it refused those sells, and its repair also dropped the original over-max sale (approved net govt change on C004 day 32: −58 rupees). The breach stayed open another day.
+- How I noticed: The first full fast run of the Phase 9 invariants: adversarial backend, crash scenario, `('C004', 'B3', 'govt_bond:max')` took 4 days > K=3 with no conflict evidence, so the documented tolerance did not (and should not) cover it.
+- Fix: `_redeploy` reinvests into underweight classes only if volatility stays under `max(target, current)`; otherwise it keeps cash up to the cash band and buys the least volatile classes. The below-minimum B4 stage runs only if B4 is breached before any planned trade (`starts_over_ceiling`), the same condition the gate applies. Guarded by `test_over_max_proceeds_do_not_create_a_volatility_breach` and `test_over_max_cure_succeeds_and_never_breaches_the_ceiling` (`tests/unit/test_vol_trend.py`); both fail with the old lines restored.
+
+## 2026-12-04 – Phase 9 – First version of the trend-aware cure made the crash run worse
+- What the AI did wrong: I applied the new volatility-trend margin to both the B4 cure target and the volatility cap of the class-minimum refill. A lower refill cap stops the refill while volatility is still under the ceiling, which prolongs the B3 breach.
+- How I noticed: Re-running crash seed 42 gave 5 overdue passive breaches instead of 3.
+- Fix: The margin applies only to the B4 cure (`_vol_target(anticipate=True)`).
+
+## 2026-12-04 – Phase 9 – Adversarial analyst made full runs impractically slow
+- What the AI did wrong: The first `AdversarialBackend` analyst picked a random regime every day. A regime change reviews every account, so every account was reviewed daily and one full run took about 20 minutes.
+- How I noticed: The background matrix run did not finish in the expected time.
+- Fix: The hostile regime view persists and flips with `agents.adversarial.regime_flip_prob`. Guarded by `test_regime_view_flips_only_with_the_configured_probability`.
+
+## 2026-12-04 – Phase 9 – Wrong assumptions in new tests, the oracle and a docstring
+- What the AI did wrong:
+  - The oracle's I5 rounded the portfolio total to the paisa; the system values each position to the paisa and then sums.
+  - An attack test expected a short sale to be rejected; the documented policy repairs it (clips to the holding).
+  - A fixture put an issuer exactly at the 8% limit, so transaction costs pushed it over.
+  - `test_trend_margin_bounded` required `margin > 0` to match a strict float comparison; a one-ulp volatility rise gives a margin of 2e-16.
+  - I described "unknown instrument" proposals as schema-invalid. They are schema-valid; the PM agent's semantic check rejects them.
+- How I noticed: Failing tests on their first runs (the one-ulp case only on a later run, when Hypothesis drew it).
+- Fix: The oracle uses the per-position convention; the assertions and fixture were corrected; the `adversarial.py` module doc now says which check rejects which payload.
+
+## 2026-12-04 – Phase 9 – Corrective planner left curable breaches open for days (three causes)
+- What the AI did wrong: Planner bugs from Phases 5 / 8.1, reachable mainly with the odd portfolios a hostile agent can steer into:
+  - A `cash:max` cure bought only classes below *target*; with their issuers full, the cash stayed over its maximum (up to 10 days, one rule-backend case in crash seed 2024). It also assumed the whole cash class was raw cash and never redeemed the liquid fund.
+  - It reinvested 100% of sale proceeds, ignoring the gate's price buffer and costs. The batch failed H4, and the repair dropped the sells that were curing the breach.
+  - Replacing an unsuitable bond, it found no issuer room because the same companies' shares filled the 8% limit. Selling would breach `corp_bond:min`, so the gate refused and a hard rule (H2) stayed breached for 17 days.
+- How I noticed: The first `make test-all`: 7 runs failed I3, with up to 52 days to cure and no IPS-conflict evidence. I traced planner output and gate verdicts on individual days.
+- Fix: A second pass puts cash overflow into the least volatile classes up to their band maximum; the liquid fund is redeemed; buys are scaled to the gate's cash projection (`_affordable`); `_buy_after_making_room` swaps same-issuer holdings of other classes. The tolerance and gate rules were not changed. Guarded by `tests/unit/test_corrective.py` (its four breach tests fail on the previous planner).
+
+## 2026-12-04 – Phase 9 – Artifacts differed between identical runs (set fields in hash order)
+- What the AI did wrong: `jsonable()` sorted bare sets but dumped Pydantic models with `model_dump(mode="json")`, which writes `frozenset` fields in hash-seed order. My new `client_history.jsonl` exposed it. The fast determinism test passed because it re-ran inside one process, where the order is stable.
+- How I noticed: The four slow I8 tests, which re-run in separate worker processes, got different hashes.
+- Fix: `jsonable()` sorts set fields inside models. Guarded by `test_model_set_fields_serialise_identically_across_hash_seeds` (subprocesses with different `PYTHONHASHSEED`). The slow re-runs also share one config path, which `settings.json` records.

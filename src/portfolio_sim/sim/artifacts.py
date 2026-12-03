@@ -31,16 +31,29 @@ ARTIFACT_FILES: tuple[str, ...] = (
     "permitted_deviations.jsonl",
     "client_messages.jsonl",
     "withdrawals.jsonl",
+    "client_history.jsonl",
     "agent_decisions.jsonl",
     "llm_calls.jsonl",
     "metrics.json",
 )
 
 
+def _sort_sets(raw: Any, plain: Any) -> Any:
+    """``plain`` (JSON-mode dump of a model) with every list that was a set in ``raw`` (the
+    python-mode dump) sorted: set iteration order differs between processes (hash seed)."""
+    if isinstance(raw, set | frozenset):
+        return sorted(plain)
+    if isinstance(raw, Mapping):
+        return {k: _sort_sets(r, v) for r, (k, v) in zip(raw.values(), plain.items(), strict=True)}
+    if isinstance(raw, list | tuple):
+        return [_sort_sets(r, v) for r, v in zip(raw, plain, strict=True)]
+    return plain
+
+
 def jsonable(obj: Any) -> Any:
     """Plain JSON data for ``obj`` (Pydantic models via ``mode="json"``, Decimal as str)."""
     if isinstance(obj, BaseModel):
-        return obj.model_dump(mode="json")
+        return _sort_sets(obj.model_dump(), obj.model_dump(mode="json"))
     if isinstance(obj, Mapping):
         return {str(k): jsonable(v) for k, v in obj.items()}
     if isinstance(obj, list | tuple | set | frozenset):

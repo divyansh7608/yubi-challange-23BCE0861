@@ -30,7 +30,7 @@ from portfolio_sim.domain.money import ZERO
 
 from .config import ComplianceConfig
 from .context import AccountContext, MarketContext, reserve_required
-from .corrective import corrective_orders
+from .corrective import plan_corrective
 from .projection import ProjectedState, state_of
 from .rules import BandRule, HardRule, Rule, RuleContext, default_rules
 from .violations import PassiveBreach, PermittedDeviation
@@ -46,6 +46,10 @@ class OpenBreach:
     opened_day: int
     last_seen_day: int
     blocked_days: int = 0
+    conflict_days: int = 0
+    """Days on which the corrective planner found the cure limited by the IPS itself (B3 class
+    minimum vs B4 volatility ceiling). Reporting only: does NOT pause the cure clock."""
+    last_conflict_day: int = -1
 
     def age(self, day: int) -> int:
         """Trading days open on ``day``, excluding blocked days."""
@@ -63,6 +67,8 @@ class CureRecord(BaseModel):
     opened_day: int
     cured_day: int
     blocked_days: int
+    conflict_days: int = 0
+    """See :attr:`OpenBreach.conflict_days` (evidence for a slow cure, never an excuse)."""
     resolution: Literal["cured", "permitted_deviation"] = "cured"
     """``permitted_deviation``: taken over by a permitted deviation on ``cured_day`` (the IPS
     precedence policy), not cured by restoring the measure."""
@@ -126,7 +132,8 @@ class ComplianceMonitor:
                 self._cured.append(CureRecord(
                     client_id=breach.client_id, rule_id=breach.rule_id, key=breach.key,
                     opened_day=breach.opened_day, cured_day=d.day,
-                    blocked_days=breach.blocked_days, resolution="permitted_deviation",
+                    blocked_days=breach.blocked_days, conflict_days=breach.conflict_days,
+                    resolution="permitted_deviation",
                 ))
             self._deviations[k] = DeviationRecord(
                 client_id=d.client_id, rule_id=d.rule_id, key=d.key,
@@ -228,6 +235,7 @@ class ComplianceMonitor:
                 self._cured.append(CureRecord(
                     client_id=e.client_id, rule_id=e.rule_id, key=e.key,
                     opened_day=e.opened_day, cured_day=day, blocked_days=e.blocked_days,
+                    conflict_days=e.conflict_days,
                 ))
         for k in sorted(self._deviations):
             if k[0] == client.client_id and k not in current:
@@ -240,12 +248,21 @@ class ComplianceMonitor:
         account: AccountContext | None = None,
     ) -> list[Order]:
         """Forced orders (``source="monitor"``) for the orchestrator to pass to
-        ``ComplianceGate.review_forced``. Empty if there is nothing to cure."""
+        ``ComplianceGate.review_forced``. Empty if there is nothing to cure.
+
+        Also notes, on the open breaches of this client, any IPS conflict the planner hit today
+        (counted once per day in ``conflict_days``; the cure clock is unaffected)."""
         account = account or AccountContext()
         if not self.detect(portfolio, client, market, account):
             return []
         ctx = self._context(client, market, account)
-        return corrective_orders(state_of(portfolio, market.state), client, ctx)
+        orders, conflicts = plan_corrective(state_of(portfolio, market.state), client, ctx)
+        for rule_id, key in sorted(conflicts):
+            entry = self._open.get((client.client_id, rule_id, key))
+            if entry is not None and entry.last_conflict_day != market.day:
+                entry.last_conflict_day = market.day
+                entry.conflict_days += 1
+        return orders
 
     def open_breaches(self) -> tuple[OpenBreach, ...]:
         """Breaches not cured yet, sorted by key."""

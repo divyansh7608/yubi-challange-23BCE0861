@@ -315,6 +315,7 @@ def run_simulation(settings: RunSettings, progress: ProgressFn | None = None) ->
         update={"run_id": run_id})
     run_dir = settings.out / "runs" / run_id
     runtime = time.perf_counter() - started
-    summary_path = write_outputs(run_dir, settings.out, run_id, world, recorder, summary, runtime)
+    summary_path = write_outputs(run_dir, settings.out, run_id, world, recorder, summary, runtime,
+                                 loop.client_history)
     return RunResult(run_id=run_id, run_dir=run_dir, summary_path=summary_path,
                      summary=summary, runtime_seconds=runtime)

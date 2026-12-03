@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from decimal import Decimal
 from pathlib import Path
 
@@ -29,3 +30,26 @@ def test_files_use_lf_line_endings(tmp_path: Path) -> None:
     write_csv(tmp_path / "x.csv", ["a", "b"], [(Decimal("1.00"), None)])
     assert (tmp_path / "x.jsonl").read_bytes() == b'{"a":1}\n{"a":2}\n'
     assert (tmp_path / "x.csv").read_bytes() == b"a,b\n1.00,\n"
+
+
+def test_model_set_fields_serialise_identically_across_hash_seeds() -> None:
+    """Regression: a frozenset inside a Pydantic model was written in hash order, so artifacts of
+    identical runs differed between processes (I8)."""
+    import subprocess
+    import sys
+
+    code = (
+        "from pydantic import BaseModel\n"
+        "from portfolio_sim.sim.artifacts import dumps\n"
+        "class Inner(BaseModel):\n    names: frozenset[str]\n"
+        "class Outer(BaseModel):\n    items: tuple[Inner, ...]\n    by_key: dict[str, Inner]\n"
+        "i = Inner(names=frozenset({'TOBACCO','FINANCIALS','ENERGY','AUTO','FMCG','METALS'}))\n"
+        "print(dumps([Outer(items=(i,), by_key={'a': i})]))\n"
+    )
+    outputs = {
+        subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                       env={**os.environ, "PYTHONHASHSEED": str(seed)}).stdout
+        for seed in range(6)
+    }
+    assert len(outputs) == 1
+    assert '["AUTO","ENERGY","FINANCIALS","FMCG","METALS","TOBACCO"]' in outputs.pop()

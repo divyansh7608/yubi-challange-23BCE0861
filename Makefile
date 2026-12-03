@@ -1,10 +1,13 @@
-.PHONY: install test run bench lint
+.PHONY: install test test-all run bench lint
 
 install:
 	uv sync
 
 test:
 	uv run pytest -m "not slow"
+
+test-all:
+	uv run pytest
 
 run:
 	uv run python -m portfolio_sim run
