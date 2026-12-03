@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.env
+reports/
+
+# Empty/unrelated local folder, not part of the project
+.dist/
