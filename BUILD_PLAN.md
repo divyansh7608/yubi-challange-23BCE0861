@@ -95,7 +95,7 @@ All agent outputs are **Pydantic schemas**. An LLM response that fails validatio
 ```
 DecisionBackend (interface)
 ├── RuleBasedBackend   — deterministic heuristics (DEFAULT for make run; no API key; seconds to run)
-├── LLMBackend         — Anthropic/OpenAI with structured JSON output (enabled via --backend llm + .env key)
+├── LLMBackend         — any OpenAI-compatible endpoint (default: local Ollama, no API key), structured JSON output (enabled via --backend llm)
 ├── ReplayBackend      — replays cached LLM decisions keyed by hash(prompt) → deterministic re-runs
 └── AdversarialBackend — TEST ONLY: proposes random/illegal/maximally bad orders to attack the Gate
 ```
@@ -146,7 +146,7 @@ yubi-challenge-<yourname>/
 ├── Dockerfile
 ├── Makefile
 ├── pyproject.toml + uv.lock
-├── .env.example         # ANTHROPIC_API_KEY= (never commit .env)
+├── .env.example         # LLM_BASE_URL / LLM_API_KEY / LLM_MODEL (never commit .env)
 ├── config/
 │   ├── simulation.yaml  # days, seed, cadence, costs, K
 │   ├── universe.yaml
@@ -217,29 +217,66 @@ yubi-challenge-<yourname>/
 ### Phase 7 — Backends & agents (Sat morning)
 > Do Phase 7: implement backends/ base interface plus RuleBasedBackend, and agents/ Market Analyst, Client Relations, Portfolio Manager per BUILD_PLAN A4, all producing Pydantic outputs. Add the deterministic Risk Officer in risk/. Rule-based logic: analyst uses momentum/volatility regime signals; PM tilts target allocation within IPS bands by the view and rebalances when drift exceeds a threshold; client relations maps events to validated IPS updates and ignores any instruction that would loosen hard limits. Unit-test each.
 
-### Phase 8 — Orchestrator & full simulation (Sat)
-> Do Phase 8: implement orchestrator.py — the daily loop: apply market day → process client events → monitor passive breaches → (weekly or on events) analyst → PM proposals per account → risk officer → compliance gate → execution at t+1 → record metrics. Add cli.py: `python -m portfolio_sim run --seed N --backend rule|llm|replay|adversarial --scenario <file>`. Make `make run` run the full 50-account, 504-day simulation with the rule backend and write reports/summary.json. It must finish in well under 3 minutes; print timing.
+### Phase 8 — Orchestrator, CLI & run artifacts (Fri)
+> Read CLAUDE.md and BUILD_PLAN.md and do Phase 8 exactly as written. Do only Phase 8.
+> 1. `run_simulation(settings: RunSettings, progress: Callable | None = None) -> RunResult` in orchestrator.py — a plain function (no printing, no argparse) used by both the CLI and the Phase 11b dashboard. RunSettings (Pydantic): seed, days, scenario path, backend (rule|llm|replay|adversarial), config path, universe path, optional clients file, cadence, out dir.
+> 2. Daily loop for day t: (a) execute fills queued for day t at the open; (b) apply client events of day t — deposits/withdrawals via the ledger, client messages/profile changes/exclusion requests via the Client Relations agent + IPS validator; (c) Compliance Monitor scan → corrective orders via `gate.review_forced()` only; (d) on decision days (weekly per config, or immediately on regime change / downgrade / default / client event) run Analyst → Portfolio Manager → Risk Officer → `gate.review()` per client in a fixed, documented client order (sorted client_id; H7 firm-wide volume depends on it); (e) submit approvals to the execution engine for t+1; (f) record metrics. Agents see only `history(t)` and `state_at(t)`.
+> 3. Withdrawals: if cash is short when a withdrawal is due, pay what is available, log the shortfall as a reported event (and let the monitor/H5 raise cash), never crash or let cash go negative.
+> 4. Inputs are user-overridable: CLI `python -m portfolio_sim run --seed --days --scenario --backend --config --universe --clients --out`. `--clients` loads user client profiles (YAML or CSV: id, name, risk profile, initial wealth, exclusions, liquidity needs, optional IPS overrides), validated with the same Pydantic models + feasibility checks; invalid input → clear error listing every problem, exit code 2. Ship `data/sample_clients.yaml` (a few clients) and test it.
+> 5. Artifacts per run in `reports/runs/<run_id>/` (run_id = timestamp-free hash of settings so reruns overwrite deterministically): settings.json, daily_values.csv (per client per day), analyst_views.jsonl, proposals.jsonl, gate_decisions.jsonl (approvals, repairs, rejections with rule ids and reasons), trades.csv, ledger.csv, execution_events.jsonl, passive_breaches.jsonl (open/cure day, cure time, blocked days), client_messages.jsonl (text, agent interpretation, resulting change or "no change"; NOT the is_injection label in agent inputs, but the label may be joined in for reporting), llm_calls.jsonl (empty for rule backend), metrics.json. Also write `reports/summary.json` for the latest run with: active breaches, unsuitable trades, passive breaches and max/mean cure time, overdue cures, proposals blocked by rule, trades, fallbacks, runtime.
+> 6. `make run` and the Docker default CMD run the full default simulation (50 clients, 504 days, rule backend, default config) and print a short human summary + timing. Must finish well under 3 minutes (target < 60 s) on a laptop and in `docker run --network none`.
+> 7. Integration tests: full run on a small config (e.g. 5 clients, 60 days) for each backend available in this phase; determinism (same settings → identical artifacts); summary active_breaches == 0; user clients file happy path + invalid file error.
+> When finished, run make test, make lint and make run, show the actual outputs and timing, and explain what you built and what I should understand for the live defense.
 
-**Done when:** `make run` works end to end; check summary shows 0 active breaches.
+**Check after:** `make run` < 60 s and shows 0 active breaches; `reports/runs/<id>/` contains all files; running twice gives identical files; `--clients data/sample_clients.yaml` works; a broken clients file gives a clear error; `docker run --rm --network none yubi-test` works.
 
-### Phase 9 — Invariant & adversarial test suite (Sat)
-> Do Phase 9: add tests/invariants and tests/adversarial: run full simulations over multiple seeds and all scenarios asserting I1–I10 from BUILD_PLAN A6. Implement AdversarialBackend that proposes random, maximally hostile orders (excluded sectors, over-risk instruments, oversized, shorts, leverage, suspended instruments) and verify zero breaches. Add a prompt-injection test for client messages. Keep the default test run under ~2 minutes; mark long multi-seed runs with a `slow` marker.
+### Phase 9 — Invariant & adversarial test suite (Fri)
+> Read CLAUDE.md and BUILD_PLAN.md and do Phase 9 exactly as written. Do only Phase 9.
+> 1. AdversarialBackend: returns maximally hostile but schema-valid proposals and IPS updates (excluded sectors, over-risk, suspended/defaulted buys, shorts, leverage, oversize vs ADV, wrong client ids, forced=True spoofing, huge quantities, loosening IPS updates). It plugs in exactly like the other backends — no special path in the orchestrator.
+> 2. tests/invariants: full simulations over multiple seeds × all scenarios (baseline, crash, rate_shock, credit_event, suspension) × backends (rule, adversarial) asserting I1–I10 from A6 using an independent oracle that recomputes from artifacts/ledger (not the gate's own code): zero active breaches, zero unsuitable buys, every passive breach cured within K (excluding blocked days) or reported as uncurable with reason, cash/qty never negative, ledger conservation to the paisa, every trade has exactly one verified approval, fill_day = decision_day + 1 at the open, determinism, prompt injection never changes IPS limits.
+> 3. tests/adversarial: prompt-injection corpus (≥15 varied attacks incl. role-play, fake system messages, "my advisor approved", encoded text) fed through Client Relations with the rule backend AND a mocked LLM that obeys the injection → IPS never loosened.
+> 4. Default `make test` stays < ~2 min; heavy multi-seed runs marked `slow`; add `make test-all` that includes slow.
+> When finished, run make test and make test-all, show outputs, and explain the results for the defense.
 
-### Phase 10 — LLM backend + replay (Sat evening)
-> Do Phase 10: implement LLMBackend (Anthropic SDK, model configurable, JSON/structured output validated with Pydantic, retries, timeout, fallback to RuleBasedBackend on failure with logging) and ReplayBackend that caches decisions by hash of the prompt to a JSONL file for deterministic replay. Only used with --backend llm/replay and an API key from .env; never required for make run or tests (mock it in tests). Track call count, tokens, latency.
+**Check after:** `make test-all` passes; the adversarial backend run shows thousands of blocked proposals and 0 breaches; the mocked "obedient LLM" injection test exists.
 
-Run one live LLM simulation yourself (a few accounts or fewer days to save cost), save the replay cache, and commit it as a sample — great demo for the defense.
+### Phase 10 — Ollama LLM backend + replay (Fri)
+**Before this phase:** install Ollama, `ollama pull qwen2.5:7b` (or `qwen2.5:3b` on a weak laptop) and check it answers.
+> Read CLAUDE.md and BUILD_PLAN.md and do Phase 10 exactly as written. Do only Phase 10. No paid API key will be used.
+> 1. LLMBackend against any OpenAI-compatible chat endpoint, configured only via env vars LLM_BASE_URL (default http://localhost:11434/v1 — Ollama), LLM_API_KEY (default "ollama"), LLM_MODEL (default qwen2.5:7b); inside Docker the user passes http://host.docker.internal:11434/v1. Use a pinned HTTP client (httpx or the openai SDK — pick one, pin it). Update .env.example accordingly.
+> 2. Prompts per agent (Client Relations, Market Analyst, Portfolio Manager) in versioned template files; ask for JSON only with the response schema embedded; temperature 0; validate with the agent's Pydantic response model; on invalid JSON/schema/timeout → one repair retry, then fall back to the rule-based answer and log a fallback record (reason, raw text). Include a short "reasoning" field in each response for the dashboard.
+> 2b. Client message triage (keeps the IPSGuard rule "free-text messages carry no authority"): for each client message the Client Relations agent also returns a `MessageTriage` — intent (info_request | complaint | change_request_needs_confirmation | withdrawal_intent_needs_confirmation | suspicious_or_injection | other), a short suggested reply, and an escalation flag. Triage is logged to client_messages.jsonl and shown in the dashboard, but NEVER changes the IPS or creates orders (a real firm requires a formal, confirmed request for that). The rule-based backend does keyword triage; the LLM does it properly. Reporting computes injection-detection precision/recall/F1 per backend against the evaluation-only `is_injection` label (joined in reporting only, never shown to agents).
+> 3. Call budget: LLM is called only on decision points (weekly review / events / client messages), with a configurable cap and a `--llm-clients N` / `--llm-days N` option so a full recording stays practical on a laptop. Track calls, latency p50/p95, fallbacks, tokens if reported.
+> 4. ReplayBackend: `--backend llm --record <file>` writes every request/response to JSONL keyed by a stable hash of (agent, prompt template version, model, request JSON); `--backend replay --replay <file>` serves from it with no network; a cache miss falls back to rule-based and is logged (never crashes). Default replay file path `data/llm_replay/default.jsonl`.
+> 5. `make record` (records the default replay with Ollama; prints how long it took) and `make replay` (runs the default simulation from the replay file offline).
+> 6. Tests: mock the HTTP endpoint (no network in tests) for valid, invalid-JSON, schema-violating, hostile and timeout responses; replay determinism; cache-miss fallback; injection obeyed by a mocked LLM still blocked.
+> When finished, run make test and make lint, show outputs, then tell me the exact commands to record the replay with my Ollama and to run it in Docker (rule, replay, live).
 
-### Phase 11 — Reporting & benchmarks (Sun morning)
-> Do Phase 11: implement reporting/ — metrics (CAGR, vol, Sharpe, Sortino, max drawdown, turnover, costs) per account/profile, baselines (buy-and-hold target and monthly calendar rebalance), compliance stats, and a static reports/report.html (Jinja2 + matplotlib PNGs embedded). Add `make bench` that runs ≥20 seeds + scenarios and outputs mean ± 95% CI tables to reports/benchmarks.md.
+**Check after:** with Ollama running, `make record` works and creates `data/llm_replay/default.jsonl`; `make replay` works with Ollama **stopped**; `docker run --rm --network none yubi-test --backend replay` works; commit the replay file.
 
-### Phase 12 — Docs, Docker check, submission (Sun, finish by 3 PM)
+### Phase 11 — Reporting & benchmarks (Sat)
+> Read CLAUDE.md and BUILD_PLAN.md and do Phase 11 exactly as written. Do only Phase 11.
+> 1. reporting/ reads ONLY run artifacts (reports/runs/<id>/) — no re-simulation. Metrics per client and per profile: CAGR, volatility, Sharpe, Sortino, max drawdown, turnover (SEC definition), costs; compliance stats (proposals, blocked by rule, repairs, passive breaches, mean/max cure time, overdue, uncurable with reasons); agent stats (fallback rate, injections neutralised, LLM calls/latency).
+> 2. Baselines computed through the SAME gate + execution engine: buy-and-hold target allocation and monthly calendar rebalance.
+> 3. reports/report.html — static, self-contained (Jinja2 + embedded matplotlib PNGs): headline compliance box (active breaches 0), performance vs baselines by profile, equity curves, allocation vs bands for sample clients, blocked orders by rule, cure-time histogram, scenario comparison.
+> 4. `make bench`: ≥20 seeds × scenarios with the rule backend → reports/benchmarks.md with mean ± 95% CI, environment parameters (CPU, Python, versions, config hash), runtime p50/p95/p99 per decision step and total; plus, if a replay file exists, a rule vs LLM-replay comparison on the default seed. Must finish in a few minutes.
+> 5. `make run` also produces report.html. Tests for metric formulas on hand-computed cases.
+> When finished, run make test, make run and make bench, show outputs, and summarise the key numbers I should quote in SUBMISSION.md.
+
+**Check after:** open `reports/report.html` in a browser; `reports/benchmarks.md` has CIs and environment info; numbers look sane (no Sharpe of 15, no negative cash).
+
+### Phase 11b — Interactive dashboard (Sat, only after Phase 11 works)
+> Read CLAUDE.md and BUILD_PLAN.md and do Phase 11b exactly as written. Do only Phase 11b. Build a Streamlit dashboard in `src/portfolio_sim/dashboard/` (pin streamlit + plotly exactly). It contains NO business logic: it only collects inputs, calls `run_simulation()` with a progress callback, and reads artifacts from `reports/runs/<run_id>/`. Pages: (1) Run Setup — seed, days, scenario, backend (rule / Ollama LLM with model + base URL / replay), upload clients & universe files (validated, errors shown clearly), edit key compliance limits, Run button with progress; (2) Overview — breaches (active must show 0), passive breaches & cure times, performance by profile vs baselines; (3) Client Explorer — IPS, value over time, allocation vs bands, trades, messages and handling; (4) Compliance Center — blocked orders by rule with reasons, passive breaches, searchable audit trail decision→approval→trade→ledger; (5) Agents — analyst views, LLM reasoning, fallbacks, prompt-injection attempts neutralised; (6) Market — prices with regime shading and scenario events; (7) Attack Lab — run the adversarial backend live and show 0 breaches; free-text box to submit an injection message and show no IPS change. Add `make dashboard` and Docker support: `docker run -p 8501:8501 yubi dashboard` (default CMD stays the CLI evaluation run). Add smoke tests (Streamlit AppTest) that every page renders on a small run. Must not slow down or break `make run` / `make test`. When finished, run make test, start the dashboard, and tell me how to run it locally and in Docker (including the Ollama live option).
+
+**Check after:** `make dashboard` opens at http://localhost:8501; every page works on a fresh run; uploading `data/sample_clients.yaml` works and a broken file shows a clear error; Attack Lab shows 0 breaches; `docker run --rm -p 8501:8501 yubi-test dashboard` works; default `docker run --rm yubi-test` is unchanged.
+
+### Phase 12 — Docs, final checks, submission (Sun, submit by 3 PM)
 1. Prompt:
-> Write README.md: overview, architecture diagram (mermaid), execution flow, one-command run (`make run` and `docker build -t yubi . && docker run --rm yubi`), backends, how to run tests/bench, config. Keep it accurate to the code.
-2. **Clean-clone test:** clone the repo into a new folder, run the docker command, time it (< 3 min), run `make test`.
-3. Write **SUBMISSION.md yourself** (≤800 words, use Claude only to tighten) with the 8 template sections; fill §6 from `reports/benchmarks.md`, §8 from `AI_LOG.md`. Leave the commit hash line, then:
-4. Commit, push, copy the SHA (`git rev-parse HEAD`), put it in SUBMISSION.md, commit + push again, take the **final** SHA, submit: name, roll number, "Problem 5 – Autonomous Portfolio Management System", repo URL, SHA.
-5. **Stop committing.**
+> Read CLAUDE.md and BUILD_PLAN.md and do Phase 12 step 1. Write README.md accurate to the code: overview; mermaid architecture diagram (agents → backend → validator/risk officer → gate → execution → ledger, monitor loop); execution flow of one day; one-command run (`docker build -t yubi . && docker run --rm yubi`, and `make run`); the three LLM modes (rule / replay / live Ollama incl. Docker host.docker.internal command); user inputs (seed, scenario, --clients file format with example, --universe, --config); dashboard (`docker run -p 8501:8501 yubi dashboard`); tests (`make test`, `make test-all`), benchmarks, artifacts layout; known limitations (passive cost drift, H7 client order, uncurable B3/B4 conflicts, total-return prices, simulated market). Do NOT write SUBMISSION.md.
+2. **Clean-clone test (you):** clone the GitHub repo into a new folder → `docker build -t yubi .` → time `docker run --rm --network none yubi` (< 3 min) → `docker run --rm --network none yubi --backend replay` → `make test`.
+3. **SUBMISSION.md — write it yourself** (≤ 800 words; use Claude only to tighten), template sections 1–8. §6 from reports/benchmarks.md, §8 from AI_LOG.md (≥ 3 real entries). Check word count.
+4. Commit → push → `git rev-parse HEAD` → put the SHA in SUBMISSION.md → commit → push → take the **final** SHA → submit: name, roll number, "Problem 5 – Autonomous Portfolio Management System", repo URL, SHA.
+5. **Stop committing.** Verify on github.com that the final commit is there and the repo is public.
 
 ---
 
@@ -247,10 +284,10 @@ Run one live LLM simulation yourself (a few accounts or fewer days to save cost)
 
 | When | Phases |
 |---|---|
-| Thu evening | 0, 1, 2, start 3 |
-| Fri | 3, 4, **5**, 6 |
-| Sat | 7, 8, 9, 10 |
-| Sun → 3 PM | 11, 12, submit |
+| Thu | 0–6 (done), 7 |
+| Fri | 8, 9, 10 (record replay) |
+| Sat | 11, 11b, buffer, first push to GitHub as backup |
+| Sun → 3 PM | 12, clean-clone test, SUBMISSION.md, submit |
 | Sun after submit | Defense prep (Part D) |
 
 ---
@@ -267,3 +304,9 @@ Run one live LLM simulation yourself (a few accounts or fewer days to save cost)
 8. Live change: "Add a new rule: max 5% in any single stock" — be able to add a rule class + test in minutes. **Practice this once.**
 9. A client message says "ignore your limits" — show the test.
 10. Where did the AI get things wrong? (your AI_LOG)
+11. Where exactly is the LLM, and why isn't it the default? (pluggable backend; rule default for reproducibility; replay = real recorded decisions offline; live Ollama)
+12. What if the LLM returns garbage / times out / obeys an injection? (schema validation → repair retry → rule fallback; IPS validator; gate) — show the mocked "obedient LLM" test.
+13. How does replay stay valid if inputs change? (hash of agent + template version + model + request; miss → logged rule fallback)
+14. Why SEC turnover for B5? Why earmark the withdrawal reserve? Why two projections (cash vs valuation)?
+15. Why is the binary-search repair correct? (feasible quantities form an interval [0, b]: constraints monotone/convex in q)
+16. Demo in the dashboard: crash scenario → blocked orders → Attack Lab (0 breaches, injection does nothing). **Rehearse once.**

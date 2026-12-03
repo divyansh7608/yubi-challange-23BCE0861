@@ -175,3 +175,31 @@ compliance:
 execution:
   cost_bps: 10
   slippage_bps: 5
+
+# --- Agents (Phase 7) -------------------------------------------------------------------------
+# Parameters of the rule-based decision logic and of the deterministic Risk Officer. Generic round
+# numbers (market rules of thumb), NOT derived from the simulator's regime parameters and not tuned
+# to any seed. Costs / price buffer are read from `execution:` / `compliance:` (single source).
+agents:
+  analyst:
+    short_window: 21           # trading days (~1 month) for short-term return / volatility
+    long_window: 63            # trading days (~1 quarter) for momentum / long-run volatility
+    min_history_days: 21       # fewer daily returns than this -> neutral view, confidence 0
+    volatile_vol: 0.20         # annualised equity-index vol at/above which the view is "volatile"
+    crisis_vol: 0.35           # ... at/above which it is "crisis"
+    crisis_drawdown: -0.15     # equity-index drawdown from its long-window peak that means "crisis"
+    momentum_scale: 0.5        # tilt = clip(scale * long return / (long vol * sqrt(window years)))
+    regime_bias:               # added to the momentum tilt per asset class (then clipped to [-1, 1])
+      calm: {}
+      volatile: {equity: -0.3, corp_bond: -0.1, govt_bond: 0.1}
+      crisis: {equity: -0.8, corp_bond: -0.3, govt_bond: 0.3, gold: 0.3}
+  portfolio_manager:
+    max_tilt: 0.05             # max shift of an asset-class target (weight) at tilt 1, confidence 1
+    band_margin: 0.01          # keep tilted class targets this far inside the IPS band
+    drift_threshold: 0.03      # rebalance only when some class weight is this far from its target
+    concentration_margin: 0.01 # stay this far below issuer / sector limits when allocating
+    min_trade_value: 5000      # INR; smaller per-instrument adjustments are skipped
+  risk_officer:
+    vol_budget_fraction: 0.95       # scale buys down so projected vol <= this x IPS volatility ceiling
+    turnover_budget_fraction: 0.90  # scale the proposal so month turnover <= this x IPS turnover cap
+    search_steps: 20                # bisection steps for the scale factors
