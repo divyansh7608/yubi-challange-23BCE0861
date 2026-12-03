@@ -176,6 +176,13 @@ execution:
   cost_bps: 10
   slippage_bps: 5
 
+# --- Orchestrator (Phase 8) -------------------------------------------------------------------
+# Decision cadence of the daily loop. The monitor and execution run every day; the Portfolio
+# Manager reviews every account on scheduled days and, immediately, on triggers (analyst regime
+# change, downgrade/default of a held instrument, client event). Day 0 is the onboarding review.
+orchestrator:
+  review_every_days: 5         # weekly review (5 trading days)
+
 # --- Agents (Phase 7) -------------------------------------------------------------------------
 # Parameters of the rule-based decision logic and of the deterministic Risk Officer. Generic round
 # numbers (market rules of thumb), NOT derived from the simulator's regime parameters and not tuned

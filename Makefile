@@ -7,7 +7,7 @@ test:
 	uv run pytest -m "not slow"
 
 run:
-	uv run python -m portfolio_sim.cli
+	uv run python -m portfolio_sim run
 
 bench:
 	@echo "bench not implemented yet (lands in Phase 11)"

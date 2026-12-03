@@ -12,7 +12,11 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src ./src
 COPY config ./config
+COPY data ./data
 RUN uv sync --frozen --no-dev
 
 # Runtime must not touch the network: --no-sync forbids any re-resolve/install.
-CMD ["uv", "run", "--frozen", "--no-sync", "python", "-m", "portfolio_sim.cli"]
+# Extra arguments are passed to the CLI: `docker run img --seed 7` runs `... portfolio_sim --seed 7`
+# (`run` is the default subcommand).
+ENTRYPOINT ["uv", "run", "--frozen", "--no-sync", "python", "-m", "portfolio_sim"]
+CMD ["run"]

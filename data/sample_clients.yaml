@@ -1,0 +1,41 @@
+# Sample user client profiles for `python -m portfolio_sim run --clients data/sample_clients.yaml`.
+#
+# Per client: id, name, risk_profile (conservative | moderate | aggressive), initial_wealth (INR),
+# and optionally excluded_sectors / excluded_instruments, liquidity_needs (scheduled withdrawals:
+# day + amount) and ips_overrides (any of: bands, max_issuer_weight, max_sector_weight,
+# min_cash_weight, max_monthly_turnover, max_portfolio_volatility).
+# The IPS starts from the profile's template in config/simulation.yaml; max_risk_score always comes
+# from the profile. Everything is validated (schema, IPS consistency, feasibility, universe ids);
+# an invalid file is rejected with every problem listed.
+clients:
+  - id: U001
+    name: Asha Rao
+    risk_profile: conservative
+    initial_wealth: 2500000
+    liquidity_needs:
+      - {day: 120, amount: 75000, description: school fees}
+      - {day: 300, amount: 75000, description: school fees}
+
+  - id: U002
+    name: Vikram Mehta
+    risk_profile: moderate
+    initial_wealth: 8000000
+    excluded_sectors: [TOBACCO]
+    ips_overrides:
+      max_portfolio_volatility: 0.09
+
+  - id: U003
+    name: Neha Kapoor
+    risk_profile: aggressive
+    initial_wealth: 15000000
+    excluded_sectors: [TOBACCO, ENERGY]
+    ips_overrides:
+      max_issuer_weight: 0.08
+
+  - id: U004
+    name: Rahul Iyer
+    risk_profile: moderate
+    initial_wealth: 4000000
+    excluded_instruments: [BBB_CORP_2]
+    liquidity_needs:
+      - {day: 200, amount: 100000, description: home renovation}
