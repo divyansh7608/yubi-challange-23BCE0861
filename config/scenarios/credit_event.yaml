@@ -1,0 +1,9 @@
+name: credit_event
+description: >
+  AA_CORP_2 is downgraded to BBB (risk score 3 -> 4, -6% price gap), so it becomes unsuitable for
+  moderate clients; later BBB_CORP_3 defaults (35% recovery, frozen price, no further trading).
+events:
+  - {type: credit_downgrade, day: 200, instrument_id: AA_CORP_2, new_rating: BBB,
+     new_risk_score: 4, price_shock: -0.06}
+  - {type: credit_default, day: 320, instrument_id: BBB_CORP_3, recovery_rate: 0.35,
+     new_rating: D, new_risk_score: 5}

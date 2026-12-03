@@ -1,0 +1,7 @@
+name: equity_crash
+description: >
+  Equity market falls 35% over 5 trading days, followed by a 40-day forced crisis regime.
+  The regime shift starts after the crash window so the crash size itself is measurable.
+events:
+  - {type: equity_crash, day: 250, magnitude: -0.35, duration_days: 5}
+  - {type: regime_shift, day: 255, regime: crisis, duration_days: 40}

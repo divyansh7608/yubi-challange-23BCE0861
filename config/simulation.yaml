@@ -1,0 +1,37 @@
+# Simulation configuration. Later phases add their own sections (clients, costs, cadence, K, ...).
+seed: 42
+trading_days: 504            # ~2 years
+
+market:
+  trading_days_per_year: 252
+  overnight_share: 0.3       # share of each day's base return realised in the open gap
+  factors: [market, rates, credit, gold]
+  factor_vols:               # annualised; rates/credit in yield units (0.008 = 80bp)
+    market: 0.15
+    rates: 0.008
+    credit: 0.006
+    gold: 0.13
+  correlation:               # rows/cols in `factors` order
+    - [ 1.0,  0.2, -0.5, -0.1]
+    - [ 0.2,  1.0, -0.2, -0.1]
+    - [-0.5, -0.2,  1.0,  0.1]
+    - [-0.1, -0.1,  0.1,  1.0]
+  regimes:
+    initial: calm
+    transition:              # daily Markov transition probabilities (rows sum to 1)
+      calm:     {calm: 0.985, volatile: 0.013, crisis: 0.002}
+      volatile: {calm: 0.040, volatile: 0.950, crisis: 0.010}
+      crisis:   {calm: 0.005, volatile: 0.045, crisis: 0.950}
+    params:                  # factor_drift is annualised, in each factor's own units
+      calm:
+        vol_multiplier: 0.8
+        idio_multiplier: 0.9
+        factor_drift: {market: 0.14, rates: 0.0, credit: -0.002, gold: 0.03}
+      volatile:
+        vol_multiplier: 1.5
+        idio_multiplier: 1.3
+        factor_drift: {market: 0.0, rates: 0.0, credit: 0.005, gold: 0.06}
+      crisis:
+        vol_multiplier: 2.5
+        idio_multiplier: 1.8
+        factor_drift: {market: -0.35, rates: -0.01, credit: 0.03, gold: 0.15}

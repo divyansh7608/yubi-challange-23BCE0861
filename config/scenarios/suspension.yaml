@@ -1,0 +1,4 @@
+name: suspension
+description: LEAFCO_EQ trading is suspended for 20 days; price frozen, then reopens with a gap.
+events:
+  - {type: suspension, day: 150, instrument_id: LEAFCO_EQ, duration_days: 20}

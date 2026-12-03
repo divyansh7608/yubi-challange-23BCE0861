@@ -1,0 +1,4 @@
+name: rate_shock
+description: Parallel +200bp yield shock over 3 trading days; long-duration bonds fall the most.
+events:
+  - {type: rate_shock, day: 300, shift_bp: 200, duration_days: 3}
