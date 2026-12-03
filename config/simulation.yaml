@@ -169,7 +169,9 @@ compliance:
     prior_vol: {cash: 0.005, govt_bond: 0.05, corp_bond: 0.07, equity: 0.25, gold: 0.15}
     prior_correlation: 0.3
 
-# --- Execution costs (used by the gate's cash projection now; by execution in Phase 6) ----------
+# --- Execution costs (gate cash projection AND the execution engine) -------------------------
+# Fills happen at exactly the t+1 open; (cost_bps + slippage_bps) x gross notional is booked as
+# one explicit COST ledger entry per trade.
 execution:
   cost_bps: 10
   slippage_bps: 5
