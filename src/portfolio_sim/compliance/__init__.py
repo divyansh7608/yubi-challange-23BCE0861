@@ -13,10 +13,16 @@ from portfolio_sim.compliance.corrective import corrective_orders
 from portfolio_sim.compliance.gate import (
     BatchEvaluator,
     ComplianceGate,
+    is_class_min,
     max_passing_quantity,
     with_quantity,
 )
-from portfolio_sim.compliance.monitor import ComplianceMonitor, CureRecord, OpenBreach
+from portfolio_sim.compliance.monitor import (
+    ComplianceMonitor,
+    CureRecord,
+    DeviationRecord,
+    OpenBreach,
+)
 from portfolio_sim.compliance.projection import (
     ProjectedState,
     Valuation,
@@ -44,6 +50,7 @@ from portfolio_sim.compliance.rules import (
 from portfolio_sim.compliance.violations import (
     GateDecision,
     PassiveBreach,
+    PermittedDeviation,
     Rejection,
     Repair,
     RuleKind,
@@ -60,12 +67,14 @@ __all__ = [
     "ComplianceMonitor",
     "Covariance",
     "CureRecord",
+    "DeviationRecord",
     "ExecutionCostConfig",
     "GateDecision",
     "HardRule",
     "MarketContext",
     "OpenBreach",
     "PassiveBreach",
+    "PermittedDeviation",
     "ProjectedState",
     "Rejection",
     "Repair",
@@ -81,6 +90,7 @@ __all__ = [
     "corrective_orders",
     "default_rules",
     "estimate_covariance",
+    "is_class_min",
     "issuer_weights",
     "load_compliance_config",
     "max_passing_quantity",

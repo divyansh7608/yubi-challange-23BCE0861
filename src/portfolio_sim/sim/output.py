@@ -39,7 +39,7 @@ def _passive_breach_rows(world: World) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = [
         {"client_id": c.client_id, "rule_id": c.rule_id, "key": c.key,
          "opened_day": c.opened_day, "cured_day": c.cured_day, "blocked_days": c.blocked_days,
-         "cure_days": c.cure_days, "status": "cured", "overdue": c.cure_days > k}
+         "cure_days": c.cure_days, "status": c.resolution, "overdue": c.cure_days > k}
         for c in world.monitor.cure_records
     ]
     rows += [
@@ -48,6 +48,16 @@ def _passive_breach_rows(world: World) -> list[dict[str, Any]]:
          "cure_days": None, "age_at_end": b.age(last), "status": "open_at_end",
          "overdue": b.age(last) > k}
         for b in world.monitor.open_breaches()
+    ]
+    return sorted(rows, key=lambda r: (r["opened_day"], r["client_id"], r["rule_id"], r["key"]))
+
+
+def _deviation_rows(world: World) -> list[dict[str, Any]]:
+    last = world.market.n_days - 1
+    rows = [
+        {**jsonable(d), "days_open": d.days_open(last),
+         "status": "closed" if d.closed_day is not None else "open_at_end"}
+        for d in world.monitor.deviation_records
     ]
     return sorted(rows, key=lambda r: (r["opened_day"], r["client_id"], r["rule_id"], r["key"]))
 
@@ -112,6 +122,7 @@ def write_outputs(
     ))
     write_jsonl(run_dir / "execution_events.jsonl", world.engine.audit_log)
     write_jsonl(run_dir / "passive_breaches.jsonl", _passive_breach_rows(world))
+    write_jsonl(run_dir / "permitted_deviations.jsonl", _deviation_rows(world))
     write_jsonl(run_dir / "client_messages.jsonl", rec.client_events)
     write_jsonl(run_dir / "withdrawals.jsonl", rec.withdrawals)
     write_jsonl(run_dir / "agent_decisions.jsonl", world.decision_log.records)

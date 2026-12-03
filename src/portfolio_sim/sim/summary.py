@@ -33,6 +33,24 @@ from .world import World
 ClientHistory = Mapping[str, Sequence[tuple[int, Client]]]
 
 
+CAPACITY_RULES = frozenset({"H7"})
+"""Rules that limit *how much* can trade today (firm-wide liquidity), not whether a trade is
+allowed. Their rejections and clips are reported as capacity-limited, not as rule violations."""
+
+
+class PassiveStats(BaseModel):
+    """Passive breaches of one rule."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    count: int
+    cured: int
+    open_at_end: int
+    mean_cure_days: float | None
+    max_cure_days: int | None
+    overdue: int
+
+
 class Summary(BaseModel):
     """Headline numbers of one run (runtime is added only in ``reports/summary.json``)."""
 
@@ -57,6 +75,14 @@ class Summary(BaseModel):
     overdue_cures: int
     cure_window_days: int
     breach_client_days: int
+    passive_by_rule: dict[str, PassiveStats]
+    passive_superseded_by_deviation: int
+    """Passive breaches taken over by a permitted deviation (counted in cure stats up to then)."""
+
+    permitted_deviations: int
+    permitted_deviations_open_at_end: int
+    mean_deviation_days: float | None
+    max_deviation_days: int | None
 
     proposals: int
     proposals_skipped: int
@@ -65,9 +91,16 @@ class Summary(BaseModel):
     orders_repaired: int
     orders_rejected: int
     blocked_by_rule: dict[str, int]
+    """Agent orders rejected for a rule violation, by rule (capacity rules excluded)."""
+    capacity_limited_rejected: int
+    """Agent orders rejected only because the firm-wide H7 allowance was used up."""
+    capacity_limited_repaired: int
+    """Agent orders approved at a smaller quantity because of H7."""
     forced_orders_approved: int
     forced_orders_rejected: int
     forced_blocked_by_rule: dict[str, int]
+    forced_capacity_limited_rejected: int
+    forced_capacity_limited_repaired: int
 
     trades: int
     approvals_pending_at_end: int
@@ -151,9 +184,22 @@ def _buy_problems(t: Trade, state: MarketState, client: Client) -> list[str]:
     return p
 
 
-def _rule_counts(decisions: list[dict], forced: bool) -> tuple[Counter[str], int, int, int]:
+class GateCounts(BaseModel):
+    """Gate outcome counts for agent or forced reviews."""
+
+    blocked: dict[str, int]
+    approved: int
+    repaired: int
+    rejected: int
+    capacity_rejected: int
+    capacity_repaired: int
+
+
+def gate_counts(decisions: list[dict], forced: bool) -> GateCounts:
+    """Gate outcome counts. A rejection counts under every *violated* rule; one whose only
+    reasons are capacity rules (H7) counts as capacity-limited instead."""
     blocked: Counter[str] = Counter()
-    approved = repaired = rejected = 0
+    approved = repaired = rejected = cap_rejected = cap_repaired = 0
     for d in decisions:
         if d["forced"] is not forced:
             continue
@@ -161,9 +207,38 @@ def _rule_counts(decisions: list[dict], forced: bool) -> tuple[Counter[str], int
         repaired += len(d["repaired"])
         rejected += len(d["rejected"])
         for r in d["rejected"]:
-            for rule in sorted({v["rule_id"] for v in r["violations"]}):
+            rules = {v["rule_id"] for v in r["violations"]}
+            if rules <= CAPACITY_RULES:
+                cap_rejected += 1
+            for rule in sorted(rules - CAPACITY_RULES):
                 blocked[rule] += 1
-    return blocked, approved, repaired, rejected
+        cap_repaired += sum(1 for r in d["repaired"]
+                            if any(v["rule_id"] in CAPACITY_RULES for v in r["violations"]))
+    return GateCounts(blocked=dict(sorted(blocked.items())), approved=approved,
+                       repaired=repaired, rejected=rejected, capacity_rejected=cap_rejected,
+                       capacity_repaired=cap_repaired)
+
+
+def passive_stats(world: World) -> dict[str, PassiveStats]:
+    """Passive breach statistics per rule id."""
+    k = world.compliance_config.cure_window_days
+    last_day = world.market.n_days - 1
+    cured: dict[str, list[int]] = {}
+    still_open: dict[str, list[int]] = {}
+    for c in world.monitor.cure_records:
+        cured.setdefault(c.rule_id, []).append(c.cure_days)
+    for b in world.monitor.open_breaches():
+        still_open.setdefault(b.rule_id, []).append(b.age(last_day))
+    out = {}
+    for rule in sorted(set(cured) | set(still_open)):
+        days, ages = cured.get(rule, []), still_open.get(rule, [])
+        out[rule] = PassiveStats(
+            count=len(days) + len(ages), cured=len(days), open_at_end=len(ages),
+            mean_cure_days=round(sum(days) / len(days), 4) if days else None,
+            max_cure_days=max(days) if days else None,
+            overdue=sum(1 for d in (*days, *ages) if d > k),
+        )
+    return out
 
 
 def build_summary(world: World, rec: Recorder, history: ClientHistory) -> Summary:
@@ -178,9 +253,11 @@ def build_summary(world: World, rec: Recorder, history: ClientHistory) -> Summar
         1 for b in still_open if b.age(last_day) > k)
 
     problems, unsuitable = audit_trades(world, history)
-    blocked, approved, repaired, rejected = _rule_counts(rec.gate_decisions, forced=False)
-    f_blocked, f_approved, _, f_rejected = _rule_counts(rec.gate_decisions, forced=True)
+    agent = gate_counts(rec.gate_decisions, forced=False)
+    frc = gate_counts(rec.gate_decisions, forced=True)
     made = [p for p in rec.proposals if p.get("skipped") is None]
+    deviations = world.monitor.deviation_records
+    dev_days = [d.days_open(last_day) for d in deviations if d.closed_day is not None]
 
     log = world.decision_log
     messages = [e for e in rec.client_events if e["type"] == "client_message"]
@@ -207,16 +284,27 @@ def build_summary(world: World, rec: Recorder, history: ClientHistory) -> Summar
         overdue_cures=overdue,
         cure_window_days=k,
         breach_client_days=rec.breach_detections,
+        passive_by_rule=passive_stats(world),
+        passive_superseded_by_deviation=sum(
+            1 for c in cured if c.resolution == "permitted_deviation"),
+        permitted_deviations=len(deviations),
+        permitted_deviations_open_at_end=sum(1 for d in deviations if d.closed_day is None),
+        mean_deviation_days=round(sum(dev_days) / len(dev_days), 4) if dev_days else None,
+        max_deviation_days=max(dev_days) if dev_days else None,
         proposals=sum(1 for p in made if p["orders"]),
         proposals_skipped=len(rec.proposals) - len(made),
         orders_proposed=sum(len(p["orders"]) for p in made),
-        orders_approved=approved,
-        orders_repaired=repaired,
-        orders_rejected=rejected,
-        blocked_by_rule=dict(sorted(blocked.items())),
-        forced_orders_approved=f_approved,
-        forced_orders_rejected=f_rejected,
-        forced_blocked_by_rule=dict(sorted(f_blocked.items())),
+        orders_approved=agent.approved,
+        orders_repaired=agent.repaired,
+        orders_rejected=agent.rejected,
+        blocked_by_rule=agent.blocked,
+        capacity_limited_rejected=agent.capacity_rejected,
+        capacity_limited_repaired=agent.capacity_repaired,
+        forced_orders_approved=frc.approved,
+        forced_orders_rejected=frc.rejected,
+        forced_blocked_by_rule=frc.blocked,
+        forced_capacity_limited_rejected=frc.capacity_rejected,
+        forced_capacity_limited_repaired=frc.capacity_repaired,
         trades=len(world.engine.trades),
         approvals_pending_at_end=world.engine.pending_count,
         fill_cancellations=dict(sorted(cancels.items())),

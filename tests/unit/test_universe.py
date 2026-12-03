@@ -110,3 +110,48 @@ def test_non_mapping_yaml_rejected(tmp_path: Path) -> None:
 
 def test_shipped_file_exists() -> None:
     assert (CONFIG_DIR / "universe.yaml").is_file()
+
+
+# Daily traded value tiers (INR crore) documented in the header of config/universe.yaml.
+_CRORE = 10**7
+_TIERS = {"cash": 1000, "gsec": 500, "sdl": 200, "AAA": 100, "AA": 50, "BBB": 20,
+          "large": 200, "mid": 100, "small": 50, "gold": 100}
+
+
+def _tier(a: object, sector: str) -> str:
+    cls = a.asset_class  # type: ignore[attr-defined]
+    if cls is AssetClass.CASH:
+        return "cash"
+    if cls is AssetClass.GOVT_BOND:
+        return "sdl" if sector == "SUB_SOVEREIGN" else "gsec"
+    if cls is AssetClass.CORP_BOND:
+        return str(a.rating)  # type: ignore[attr-defined]
+    if cls is AssetClass.EQUITY:
+        return str(a.market_cap.value)  # type: ignore[attr-defined]
+    return "gold"
+
+
+def test_avg_daily_volume_follows_the_documented_tier_rule() -> None:
+    """ADV = round(tier daily traded value / initial price): derived, not chosen per instrument."""
+    for spec in universe().instruments:
+        a = spec.asset
+        expected = round(_TIERS[_tier(a, a.sector)] * _CRORE / spec.dynamics.price)
+        assert a.avg_daily_volume == expected, a.id
+
+
+def test_relative_liquidity_is_realistic() -> None:
+    t = _TIERS
+    assert t["cash"] >= t["gsec"] > t["sdl"] > t["AAA"] > t["AA"] > t["BBB"]
+    assert t["large"] > t["mid"] > t["small"]
+
+
+def test_firm_onboarding_fits_in_one_day_of_h7_allowance() -> None:
+    """10% of every tier's daily value covers >= 2x the peak single-instrument day-0 onboarding
+    demand measured for the default population over 8 seeds (see the universe.yaml header)."""
+    from tests.unit.compliance_factories import ccfg
+
+    peak_demand_crore = {"gsec": 6.73, "sdl": 6.73, "AAA": 3.19, "AA": 1.96, "BBB": 0.81,
+                         "large": 2.92, "mid": 1.62, "small": 1.62, "gold": 3.75}
+    frac = float(ccfg().adv_max_fraction)
+    for tier, demand in peak_demand_crore.items():
+        assert frac * _TIERS[tier] >= 2 * demand, tier

@@ -9,7 +9,9 @@ One trading day ``t`` (all clients processed in sorted ``client_id`` order):
    ledger; every other event goes to the Client Relations agent, whose proposals are vetted by the
    deterministic IPSGuard. Accepted withdrawal requests become pending withdrawals (H5 reserve).
 3. **Compliance monitor** (t >= 1) — scan for passive breaches; corrective orders go through
-   ``gate.review_forced()`` only. (Day 0 is onboarding: every account is still all cash.)
+   ``gate.review_forced()`` only. (Day 0 is onboarding: every account is still all cash.) Any
+   permitted deviation the gate records (IPS precedence: B4 risk ceiling over a B3 class
+   minimum) is handed to the monitor, which tracks it until the class is back within band.
 4. **Decisions** — the Market Analyst forms today's view (history up to t only). Accounts with a
    trigger (onboarding, client event, downgrade/default of a holding, analyst regime change,
    weekly schedule) get Portfolio Manager -> Risk Officer -> ``gate.review()``. A client whose
@@ -185,6 +187,7 @@ class _DailyLoop:
             if not orders:
                 continue
             decision = w.gate.review_forced(orders, portfolio, client, market, account)
+            w.monitor.record_deviations(decision.permitted_deviations)
             self._submit(decision, "monitor", "passive_breach:" + ",".join(
                 sorted({f"{b.rule_id}:{b.key}" for b in breaches})))
             if decision.approved:

@@ -64,6 +64,11 @@ def format_summary(result: RunResult) -> str:
     cure = (f"mean {s.mean_cure_days:.2f} / max {s.max_cure_days} days"
             if s.max_cure_days is not None else "none cured")
     blocked = ", ".join(f"{k}={v}" for k, v in s.blocked_by_rule.items()) or "none"
+    f_blocked = ", ".join(f"{k}={v}" for k, v in s.forced_blocked_by_rule.items()) or "none"
+    by_rule = "; ".join(
+        f"{r} {p.count} (max {p.max_cure_days if p.max_cure_days is not None else '-'}d, "
+        f"overdue {p.overdue})" for r, p in s.passive_by_rule.items()) or "none"
+    dev_max = f"{s.max_deviation_days}d" if s.max_deviation_days is not None else "-"
     head = (f"Run {result.run_id}: seed {s.seed}, {s.days} days, {s.n_clients} clients, "
             f"scenario {s.scenario}, backend {s.backend}")
     rows = [
@@ -71,12 +76,20 @@ def format_summary(result: RunResult) -> str:
         ("Passive breaches", (f"{s.passive_breaches} (cure: {cure}; overdue > "
                               f"{s.cure_window_days}d: {s.overdue_cures}; open at end: "
                               f"{s.passive_breaches_open_at_end})")),
+        ("  by rule", by_rule),
+        ("Permitted deviations", (f"{s.permitted_deviations} (B3 class-min under the B4 risk "
+                                  f"ceiling; max open {dev_max}; open at end "
+                                  f"{s.permitted_deviations_open_at_end})")),
         ("Proposals", (f"{s.proposals} with {s.orders_proposed} orders; approved "
                        f"{s.orders_approved}, repaired {s.orders_repaired}, rejected "
                        f"{s.orders_rejected}")),
-        ("Blocked by rule", blocked),
+        ("Blocked (rule)", blocked),
         ("Forced orders", (f"{s.forced_orders_approved} approved, "
-                           f"{s.forced_orders_rejected} rejected")),
+                           f"{s.forced_orders_rejected} rejected; blocked (rule): {f_blocked}")),
+        ("Capacity-limited", (f"H7 firm liquidity: agent {s.capacity_limited_rejected} rejected"
+                              f" / {s.capacity_limited_repaired} clipped; forced "
+                              f"{s.forced_capacity_limited_rejected} rejected / "
+                              f"{s.forced_capacity_limited_repaired} clipped")),
         ("Trades", (f"{s.trades} (costs {s.total_costs}; pending at end "
                     f"{s.approvals_pending_at_end})")),
         ("Client messages", (f"{s.client_messages} ({s.injection_messages} injection "
@@ -90,7 +103,7 @@ def format_summary(result: RunResult) -> str:
         ("Summary", result.summary_path.as_posix()),
         ("Runtime", f"{result.runtime_seconds:.1f} s"),
     ]
-    return "\n".join([head, *(f"  {k + ':':<18} {v}" for k, v in rows)])
+    return "\n".join([head, *(f"  {k + ':':<22} {v}" for k, v in rows)])
 
 
 def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None,

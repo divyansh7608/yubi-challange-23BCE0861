@@ -80,6 +80,9 @@ class ComplianceConfig(_Frozen):
     """Monitor aims corrective trades at ``limit - cure_margin``."""
     vol_tolerance: Annotated[ConfigDecimal, Field(ge=0)]
     """B4 float comparison tolerance (absolute, in annualised vol units)."""
+    risk_ceiling_overrides_class_min: bool = False
+    """IPS precedence: in ``review_forced`` only, a batch may worsen a B3 ``class:min`` measure
+    if it strictly reduces the B4 measure and worsens nothing else (a *permitted deviation*)."""
     risk_model: RiskModelConfig
     execution: ExecutionCostConfig
     concentration_exempt_sectors: frozenset[str] = frozenset()

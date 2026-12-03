@@ -83,3 +83,63 @@ Running log of mistakes made by Claude Code during development: what it did wron
   - `test_injection_messages_change_nothing_and_label_only_joined` assumed a 5-client, 60-day run would contain client messages. At the configured rate (2 per client-year), seed 11 produced none, so the test depended on chance.
 - How I noticed: Both failed on the first run of the new tests (`ClientsFileError ... got 0.99`; `assert []` on the message list).
 - Fix: The gold override is now 0.03, so targets sum to 1. The integration test's own config raises the message rate (40 per client-year, injection share 0.5), and the test now asserts that at least one injection message exists before checking that every message produced "no change". Neither change touches production code or the shipped config.
+
+## 2026-12-04 – Phase 8.1 – Liquidity (ADV) calibrated far below the firm's size
+- What the AI did wrong: In Phase 3 I chose `avg_daily_volume` per instrument by feel, without checking it against the firm's AUM (about ₹80–95 crore). AAA corporate bonds traded 50,000 units × ₹100 = ₹5 lakh a day, so H7's 10% firm-wide cap allowed ₹50,000 a day per bond. Onboarding 50 clients into corporate bonds needed 50–65 days of H7 allowance; SDL, gold and small caps needed 11–21 days. In the full default run, H7 rejected about 10,000 orders (4,148 of them forced cures), and 138 passive breaches were overdue (121 of them opened in month 1).
+- How I noticed: The user's review of the Phase 8 full-run artifacts (Phase 8.1 task). I then measured peak day-0 demand per instrument over 8 seeds with H7 effectively disabled; corporate bonds needed 50–65 days of allowance.
+- Fix:
+  - Every ADV is now derived from a documented rule in the `config/universe.yaml` header: `round(V_tier / price)`, using daily traded value tiers by class, rating and market cap. The tiers are sized so that 10% of V_tier covers the measured peak onboarding demand in one day, with ≥ 2.4× headroom. `adv_max_fraction` and K are unchanged.
+  - Six compliance tests had hard-coded the old shipped ADVs (e.g. "AAA_CORP_1 cap 5,000"). `toy_market` now pins its own `TEST_ADV`, so H7 tests no longer depend on the calibration.
+  - Guards:
+    - `test_avg_daily_volume_follows_the_documented_tier_rule`;
+    - `test_relative_liquidity_is_realistic`;
+    - `test_firm_onboarding_fits_in_one_day_of_h7_allowance`;
+    - the day-0 assertion in `test_day0_onboarding_approved_and_filled_at_day1_open` (no H7 clip during onboarding);
+    - the slow full run asserting 0 overdue cures and 0 capacity-limited orders.
+
+## 2026-12-04 – Phase 8.1 – B4 cure never used cash, and never rotated within a class
+- What the AI did wrong: `CorrectivePlanner._cure_volatility` (Phase 5) documented "shift into the lowest-volatility class with room", but excluded CASH from the sinks. It also only shifted *between* classes, selling every position in the source class pro-rata. After recalibration, the 25 remaining long-overdue breaches (up to 38 days) were all conservative clients in the day-351 rate crisis. The monitor moved G-secs into AAA bonds until corporate bonds hit their 30% maximum, then traded a few units a day. Cash, the obvious sink, sat at 8% of a 30% band, and the long G-secs were never swapped for short ones. This was not the B3/B4 conflict the task described for equities.
+- How I noticed: Inspecting C002's gate decisions on days 350–372 of the recalibrated run.
+- Fix: The B4 step now has three stages, each the smallest grid fraction on top of the previous stage's fullest result:
+  - (A) a class shift that stays within the source's minimum, with CASH as a zero-variance sink up to its band maximum minus the margin;
+  - (B) a rotation *within* each class to its least volatile eligible instruments (e.g. 10-year → 2-year G-sec), which leaves B3 untouched;
+  - (C) only under the new precedence policy, continuing below the source's minimum.
+
+  Guarded by `test_conservative_b4_cure_uses_cash_and_rotates_to_short_bonds` in `tests/unit/test_monitor.py`.
+
+## 2026-12-04 – Phase 8.1 – B4 cure could raise volatility: wrong source ranking and best effort
+- What the AI did wrong: In the credit_event scenario, the B4 cure for C005 on day 363 *bought equity to cut volatility*. The gate then rejected the batch (vol excess 0.004 → 0.025) every day, giving 3,327 forced rejections and 36 overdue breaches. There were two Phase 5 flaws:
+  - The source and sink classes were ranked by the variance of the *most volatile instrument in the universe* in that class. One defaulted BBB bond the client did not hold made corporate bonds the "source" and equity a "sink".
+  - When no grid fraction reached the target, the planner kept the fullest attempt even when it was worse than doing nothing.
+
+  On the way, I made a wrong assumption: I first guessed that unabsorbed sale proceeds were inflating cash. I changed `_shift`/`_rotate` to make no change when proceeds can't be absorbed, a sound safeguard, but it did not fix the overdue breaches. Only a debug hook printing the gate's whole-batch violations, plus a dump of the planner's working copy, showed the real cause.
+- How I noticed: The credit_event run required by the task (36 overdue breaches, `blocked (rule): B3=3264, B4=453` on forced orders), then the debug scripts above.
+- Fix:
+  - The source class is now the one whose *held* positions have the highest value-weighted variance.
+  - A sink must be less volatile than the source, judged on the instruments it could buy (cash = 0).
+  - Best effort keeps the lowest-volatility attempt, never worse than the start.
+  - Guarded by `test_b4_source_class_is_ranked_by_the_holdings_not_the_whole_universe`. I checked that it fails when the old ranking is swapped back in.
+  - The new property `test_b4_cure_never_raises_volatility` states the invariant but did **not** catch a mutation that restores the old best-effort choice, because random worlds rarely reach that case. It is kept as a general invariant, not as the regression guard.
+
+## 2026-12-04 – Phase 8.1 – B3 class minimum blocked the B4 cure; H7 reported as a rule violation
+- What the AI did wrong: In Phase 5 I left the B4-vs-B3 conflict as a "documented limitation": in a crisis, curing volatility needs equity below its band minimum, the gate refuses to worsen B3, and B4 stays open (91 days in the Phase 8 run). I also reported H7 rejections under "blocked by rule", as if a liquidity limit were a compliance violation.
+- How I noticed: The user's review of the Phase 8 run (Phase 8.1 task, root cause (b) and point 3).
+- Fix:
+  - New IPS precedence policy `compliance.risk_ceiling_overrides_class_min: true`. In `review_forced` only, and only for an account in B4 breach, a batch whose only violations are B3 `class:min` worsenings passes if it strictly reduces the B4 measure. Each one is recorded as a `PermittedDeviation` in the gate decision and in `permitted_deviations.jsonl`.
+  - The monitor tracks each deviation (not as a passive breach) and closes it when the class is back in band. Under the policy, the planner refills a class minimum only as far as the volatility ceiling allows.
+  - H7-only rejections and clips are now counted as capacity-limited, separately from rule violations.
+  - Tests:
+    - `tests/unit/test_precedence.py`: forced cure below the minimum; agent review never; refused when not in B4 breach or when B4 is not reduced; class maximum never permitted; deviation tracked and closed; open breach taken over.
+    - The gate property oracle now models the policy independently and checks that every permitted worsening it finds is reported.
+    - `tests/unit/test_summary_counts.py`.
+
+## 2026-12-04 – Phase 8.1 – New tests and one documented claim were wrong on the first run
+- What the AI did wrong:
+  - Three new tests in `test_precedence.py` had bad test data:
+    - Two asserted "no B3 breach at all" after applying real transaction costs, which nudged cash just under its minimum.
+    - One fixture portfolio was also over the G-sec maximum.
+  - In `test_universe.py`, I used a non-existent `Universe.dynamics` attribute.
+  - I gave equities a flat 3 crore peak demand, although the measurements were 2.92 (large-cap) and 1.62 (mid- and small-cap).
+  - Writing that test also showed that my `universe.yaml` comment claimed "≥ 2.5x headroom" when BBB has 2.47×.
+- How I noticed: First runs of the new tests (`{'cash:min'} == set()`, `('B3', 'govt_bond:max')`, `AttributeError`, `assert 0.1*50 >= 2*3`).
+- Fix: The assertions now target the key under test. The fixture moves the extra value into AAA bonds instead of G-secs. The universe test iterates `universe().instruments`, and the measured per-tier demands are used. The yaml comment now states the true minimum headroom (≥ 2.4×) and the per-tier demand figures.

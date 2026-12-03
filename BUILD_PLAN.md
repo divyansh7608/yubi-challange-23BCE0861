@@ -37,6 +37,8 @@ This is the sentence you will repeat in your defense: **"Safety is a property of
 
 Each instrument: `id, asset_class, sector, issuer, risk_score, rating (bonds), liquidity (avg daily volume), status (active/suspended/defaulted)`.
 
+**Calibration (Phase 8.1).** Liquidity is derived, not hand-picked: `avg_daily_volume = round(V_tier / initial price)`, where V_tier is a typical daily traded value per instrument (INR crore: liquid fund 1000, G-Sec 500, SDL 200, AAA 100, AA 50, BBB 20, large/mid/small-cap equity 200/100/50, gold ETF 100). Sizing rule: H7's 10% firm-wide allowance must cover the firm's peak single-instrument onboarding demand for the default 50 clients (~₹80–95 cr AUM) in one day, well inside K=3 (measured headroom ≥ 2.4×). The first version used ADVs 10–100× too small for that AUM, so onboarding into corporate bonds took months and H7 rejected ~10,000 orders. `adv_max_fraction` and K are unchanged; if the population grows, scale V_tier with AUM. IPS precedence: when a crisis makes the B4 volatility ceiling and a B3 class minimum conflict, `compliance.risk_ceiling_overrides_class_min: true` lets **only** the monitor's forced cures go below the class minimum, and only if they strictly reduce B4 and worsen nothing else. Each such case is a recorded *permitted deviation* (`permitted_deviations.jsonl`), not a passive breach. Agent proposals never get this exception. H7 rejections are reported as *capacity-limited*, separately from rule violations.
+
 **Market simulator** — seeded, no real data needed:
 - Daily returns from a **factor model** (market, rates, credit, gold factors) with correlated shocks (Cholesky) + idiosyncratic noise.
 - **Regime switching** (calm / volatile / crisis) via a Markov chain.

@@ -19,7 +19,9 @@ lists open breaches older than ``cure_window_days`` (K) net of blocked days.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -31,7 +33,7 @@ from .context import AccountContext, MarketContext, reserve_required
 from .corrective import corrective_orders
 from .projection import ProjectedState, state_of
 from .rules import BandRule, HardRule, Rule, RuleContext, default_rules
-from .violations import PassiveBreach
+from .violations import PassiveBreach, PermittedDeviation
 
 
 @dataclass
@@ -61,6 +63,9 @@ class CureRecord(BaseModel):
     opened_day: int
     cured_day: int
     blocked_days: int
+    resolution: Literal["cured", "permitted_deviation"] = "cured"
+    """``permitted_deviation``: taken over by a permitted deviation on ``cured_day`` (the IPS
+    precedence policy), not cured by restoring the measure."""
 
     @property
     def cure_days(self) -> int:
@@ -68,14 +73,75 @@ class CureRecord(BaseModel):
         return self.cured_day - self.opened_day - self.blocked_days
 
 
+class DeviationRecord(BaseModel):
+    """A permitted deviation (IPS precedence policy) from the decision day that opened it until
+    the monitor finds the measure back at 0 (``closed_day``; None while still open)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    client_id: str
+    rule_id: str
+    key: str
+    overridden_by: str
+    reason: str
+    opened_day: int
+    closed_day: int | None = None
+    superseded_breach_opened_day: int | None = None
+    """Open day of a passive breach on the same key that this deviation took over, if any."""
+
+    def days_open(self, day: int) -> int:
+        """Trading days open as of ``day`` (or until closing)."""
+        return (self.closed_day if self.closed_day is not None else day) - self.opened_day
+
+
 class ComplianceMonitor:
-    """Detects passive breaches, proposes forced corrections, tracks cure times."""
+    """Detects passive breaches, proposes forced corrections, tracks cure times and permitted
+    deviations (IPS precedence policy).
+
+    A B3 key under an open permitted deviation is *not* a passive breach (the policy says the risk
+    ceiling takes precedence); it is still reported by :meth:`detect` so the corrective planner
+    restores the class as soon as the volatility ceiling leaves room, and the deviation closes on
+    the first scan where its measure is back at 0. If a passive breach on that key was already
+    open when the deviation opened, it is closed with ``resolution="permitted_deviation"``.
+    """
 
     def __init__(self, config: ComplianceConfig, rules: tuple[Rule, ...] | None = None) -> None:
         self._config = config
         self._rules = rules if rules is not None else default_rules()
         self._open: dict[tuple[str, str, str], OpenBreach] = {}
         self._cured: list[CureRecord] = []
+        self._deviations: dict[tuple[str, str, str], DeviationRecord] = {}
+        self._closed_deviations: list[DeviationRecord] = []
+
+    def record_deviations(self, deviations: Iterable[PermittedDeviation]) -> None:
+        """Start tracking the permitted deviations of an approved forced batch (orchestrator)."""
+        for d in deviations:
+            k = (d.client_id, d.rule_id, d.key)
+            if k in self._deviations:
+                continue  # already open: the earlier opening day stands
+            superseded = None
+            breach = self._open.pop(k, None)
+            if breach is not None:
+                superseded = breach.opened_day
+                self._cured.append(CureRecord(
+                    client_id=breach.client_id, rule_id=breach.rule_id, key=breach.key,
+                    opened_day=breach.opened_day, cured_day=d.day,
+                    blocked_days=breach.blocked_days, resolution="permitted_deviation",
+                ))
+            self._deviations[k] = DeviationRecord(
+                client_id=d.client_id, rule_id=d.rule_id, key=d.key,
+                overridden_by=d.overridden_by, reason=d.reason, opened_day=d.day,
+                superseded_breach_opened_day=superseded,
+            )
+
+    def open_deviations(self) -> tuple[DeviationRecord, ...]:
+        """Permitted deviations not closed yet, sorted by key."""
+        return tuple(self._deviations[k] for k in sorted(self._deviations))
+
+    @property
+    def deviation_records(self) -> tuple[DeviationRecord, ...]:
+        """Every permitted deviation: closed ones in closing order, then the open ones."""
+        return (*self._closed_deviations, *self.open_deviations())
 
     def _context(
         self, client: Client, market: MarketContext, account: AccountContext
@@ -147,6 +213,8 @@ class ComplianceMonitor:
         for b in breaches:
             k = (b.client_id, b.rule_id, b.key)
             current.add(k)
+            if k in self._deviations:
+                continue  # permitted deviation, not a passive breach
             entry = self._open.get(k)
             if entry is None:
                 entry = self._open[k] = OpenBreach(b.client_id, b.rule_id, b.key, day, day)
@@ -161,6 +229,10 @@ class ComplianceMonitor:
                     client_id=e.client_id, rule_id=e.rule_id, key=e.key,
                     opened_day=e.opened_day, cured_day=day, blocked_days=e.blocked_days,
                 ))
+        for k in sorted(self._deviations):
+            if k[0] == client.client_id and k not in current:
+                d = self._deviations.pop(k)
+                self._closed_deviations.append(d.model_copy(update={"closed_day": day}))
         return breaches
 
     def corrective_orders(

@@ -51,6 +51,22 @@ class Repair(_Frozen):
     violations: tuple[Violation, ...] = Field(min_length=1)
 
 
+class PermittedDeviation(_Frozen):
+    """A band measure an approved *forced* batch was allowed to worsen under the IPS precedence
+    policy (``risk_ceiling_overrides_class_min``): a B3 ``class:min`` measure, because the batch
+    strictly reduced the B4 volatility excess and worsened nothing else."""
+
+    client_id: str
+    rule_id: str
+    key: str
+    day: int
+    """Decision day of the batch that opened (or extended) the deviation."""
+    overridden_by: str = "B4"
+    measure_before: Annotated[Decimal, Field(ge=0)]
+    measure_after: Annotated[Decimal, Field(ge=0)]
+    reason: str
+
+
 class GateDecision(_Frozen):
     """Outcome of one gate review of one client's batch."""
 
@@ -61,6 +77,8 @@ class GateDecision(_Frozen):
     approved: tuple[ApprovedOrder, ...] = ()
     repaired: tuple[Repair, ...] = ()
     rejected: tuple[Rejection, ...] = ()
+    permitted_deviations: tuple[PermittedDeviation, ...] = ()
+    """Band measures the approved batch worsens under the precedence policy (forced only)."""
 
     @property
     def approval_ids(self) -> tuple[str, ...]:

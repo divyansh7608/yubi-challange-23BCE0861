@@ -92,6 +92,23 @@ def test_day0_onboarding_approved_and_filled_at_day1_open(run: RunResult) -> Non
     assert filled0
     assert {(t["decision_day"], t["fill_day"]) for t in filled0} == {("0", "1")}
     assert {t["client_id"] for t in filled0} == set(approved0.values())
+    # liquidity calibration: onboarding is never limited by the firm-wide H7 allowance
+    assert not [v for d in day0 for r in (*d["rejected"], *d["repaired"])
+                for v in r["violations"] if v["rule_id"] == "H7"]
+
+
+def test_deviation_and_capacity_reporting_present(run: RunResult) -> None:
+    decisions = jsonl(run.run_dir / "gate_decisions.jsonl")
+    assert all("permitted_deviations" in d for d in decisions)
+    assert all(d["permitted_deviations"] == [] for d in decisions if not d["forced"])
+    devs = jsonl(run.run_dir / "permitted_deviations.jsonl")
+    assert len(devs) == run.summary.permitted_deviations
+    for d in devs:
+        assert d["rule_id"] == "B3" and d["key"].endswith(":min") and d["overridden_by"] == "B4"
+    s = run.summary
+    assert "H7" not in s.blocked_by_rule and "H7" not in s.forced_blocked_by_rule
+    assert set(s.passive_by_rule) <= {"H1", "H2", "H5", "B1", "B2", "B3", "B4"}
+    assert sum(p.count for p in s.passive_by_rule.values()) == s.passive_breaches
 
 
 def test_every_trade_has_one_approval_and_fills_next_day(run: RunResult) -> None:
@@ -184,3 +201,7 @@ def test_full_default_run_under_a_minute(tmp_path: Path) -> None:
     assert (s.n_clients, s.days) == (50, 504)
     assert s.active_breaches == 0 and s.unsuitable_trades == 0
     assert result.runtime_seconds < 60
+    # Phase 8.1 calibration: the default run cures every passive breach within K days and
+    # firm-wide liquidity (H7) never limits it.
+    assert s.overdue_cures == 0 and s.passive_breaches_open_at_end == 0
+    assert s.capacity_limited_rejected == s.forced_capacity_limited_rejected == 0

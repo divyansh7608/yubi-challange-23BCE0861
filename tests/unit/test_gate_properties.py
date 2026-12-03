@@ -224,9 +224,14 @@ def fresh_gate(w: World) -> tuple[ComplianceGate, dict[str, int]]:
 
 
 def oracle_violations(
-    w: World, approved: list[Order], adv_before: dict[str, int], forced: bool
+    w: World, approved: list[Order], adv_before: dict[str, int], forced: bool,
+    permitted: list[str] | None = None,
 ) -> list[str]:
-    """Every rule broken by applying ``approved`` to ``w.portfolio`` (empty = compliant)."""
+    """Every rule broken by applying ``approved`` to ``w.portfolio`` (empty = compliant).
+
+    IPS precedence policy (forced only, config flag on, account in B4 breach): B3 ``class:min``
+    worsenings are allowed iff they are the only problems and B4 strictly falls; they are then
+    appended to ``permitted`` instead of being reported."""
     cfg, client, ips = ccfg(), w.client, w.client.ips
     state = w.market.state
     assets, close = state.assets, state.close
@@ -318,10 +323,20 @@ def oracle_violations(
     vcash_after = w.portfolio.cash - sum(
         (close[i] * d for i, d in delta.items()), D(0))
     mb, ma = measures(qty_before, w.portfolio.cash), measures(qty_after, vcash_after)
-    for k in set(mb) | set(ma):
+    worsened = []
+    for k in sorted(set(mb) | set(ma)):
         tol = cfg.vol_tolerance + D("1e-12") if k == "B4" else D("1e-24")
         if ma.get(k, D(0)) > mb.get(k, D(0)) + tol:
-            out.append(f"worsened {k}")
+            worsened.append(k)
+    b4_before, b4_after = mb.get("B4", D(0)), ma.get("B4", D(0))
+    if (forced and cfg.risk_ceiling_overrides_class_min and worsened and not out
+            and all(k.startswith("B3 ") and k.endswith(":min") for k in worsened)
+            and b4_before > cfg.vol_tolerance
+            and b4_after < b4_before - cfg.vol_tolerance + D("1e-12")):
+        if permitted is not None:
+            permitted.extend(worsened)
+        worsened = []
+    out += [f"worsened {k}" for k in worsened]
 
     if not forced:
         buys = sum((close[i] * d for i, d in delta.items() if d > 0), D(0))
@@ -345,7 +360,14 @@ def _quad(values: dict[str, Decimal], total: Decimal, cov: Covariance) -> float:
 def _check_decision(w: World, orders: list[Order], d: GateDecision, gate: ComplianceGate,
                     adv_before: dict[str, int], forced: bool) -> None:
     approved = [a.order for a in d.approved]
-    assert oracle_violations(w, approved, adv_before, forced) == []
+    permitted: list[str] = []
+    assert oracle_violations(w, approved, adv_before, forced, permitted) == []
+    # every permitted B3 class-min worsening the oracle sees is reported by the gate
+    reported = {f"{p.rule_id} {p.key}" for p in d.permitted_deviations}
+    assert set(permitted) <= reported
+    assert all(p.rule_id == "B3" and p.key.endswith(":min") for p in d.permitted_deviations)
+    if not forced:
+        assert d.permitted_deviations == ()
     # every input order is accounted for exactly once
     assert len(d.approved) + len(d.rejected) == len(orders)
     requested = defaultdict(list)
@@ -524,3 +546,24 @@ def test_oracle_accepts_empty_and_compliant_batches() -> None:
     assert oracle_violations(w, [], {}, forced=False) == []
     assert oracle_violations(w, [_o("BANKCO_EQ", "sell", 100), _o("INSURECO_EQ", "buy", 100)],
                              {}, forced=False) == []
+
+
+# --- corrective planner: the B4 step is never worse than doing nothing ---------------------
+
+
+@FAST
+@given(w=worlds())
+def test_b4_cure_never_raises_volatility(w: World) -> None:
+    """Whether or not a full cure is reachable, the planned B4 step's volatility is <= the
+    starting volatility (best effort keeps the lowest-volatility attempt, else no change)."""
+    from portfolio_sim.compliance import RuleContext, reserve_required, state_of
+    from portfolio_sim.compliance.corrective import CorrectivePlanner
+
+    cfg = ccfg()
+    ctx = RuleContext(market=w.market, account=w.account, config=cfg,
+                      reserve=reserve_required(w.client, DAY, w.account, cfg), adv_used={},
+                      forced=True)
+    planner = CorrectivePlanner(state_of(w.portfolio, w.market.state), w.client, ctx)
+    start = planner._volatility(planner.w)
+    planner._cure_volatility()
+    assert planner._volatility(planner.w) <= start + 1e-12

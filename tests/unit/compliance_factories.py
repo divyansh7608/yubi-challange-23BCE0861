@@ -2,6 +2,8 @@
 
 * ``toy_market``: the shipped universe with every price = 100 (easy arithmetic), optional per-asset
   overrides of the **as-of-day** state (risk_score, status) and prices, and the prior covariance.
+  Its average daily volumes are pinned to ``TEST_ADV`` (independent of the shipped liquidity
+  calibration), so H7 limits bind at sizes the compliance tests can reach.
 * ``real_market``: a MarketContext built from the shipped simulator (seeded, optional scenario).
 * ``base_portfolio``: a fully compliant moderate portfolio worth exactly 1,000,000.
 """
@@ -45,6 +47,20 @@ D = Decimal
 DAY = 5
 CID = "C1"
 
+TEST_ADV: dict[str, int] = {
+    "LIQUID_FUND": 5_000_000, "GSEC_2Y": 1_000_000, "GSEC_5Y": 1_000_000, "GSEC_10Y": 1_000_000,
+    "SDL_10Y": 400_000, "AAA_CORP_1": 50_000, "AAA_CORP_2": 50_000, "AAA_CORP_3": 50_000,
+    "AA_CORP_1": 30_000, "AA_CORP_2": 30_000, "AA_CORP_3": 30_000, "BBB_CORP_1": 15_000,
+    "BBB_CORP_2": 15_000, "BBB_CORP_3": 15_000, "BANKCO_EQ": 500_000, "LENDCO_EQ": 200_000,
+    "INSURECO_EQ": 400_000, "TECHSOFT_EQ": 500_000, "CODEWORKS_EQ": 200_000,
+    "CLOUDNINE_EQ": 80_000, "OILGAS_EQ": 500_000, "POWERGRID_EQ": 500_000, "SOLARX_EQ": 80_000,
+    "SMOKECO_EQ": 400_000, "LEAFCO_EQ": 150_000, "PHARMACO_EQ": 400_000, "GENOMIX_EQ": 80_000,
+    "CONSUMERCO_EQ": 500_000, "FOODWORKS_EQ": 200_000, "AUTOMAKER_EQ": 400_000,
+    "EVMOTORS_EQ": 80_000, "AUTOPARTS_EQ": 150_000, "STEELCO_EQ": 400_000,
+    "MINERCO_EQ": 150_000, "GOLD_ETF": 400_000,
+}
+"""Test-only ADV per instrument (units/day; e.g. AAA_CORP_1 -> H7 cap 5,000 at 10%)."""
+
 
 @cache
 def ccfg() -> ComplianceConfig:
@@ -60,6 +76,7 @@ def toy_market(
     """Shipped universe at price 100 (or ``prices``) with as-of-day attribute ``overrides``."""
     assets: dict[str, Asset] = {}
     for iid, a in universe().assets.items():
+        a = a.model_copy(update={"avg_daily_volume": TEST_ADV[iid]})
         if overrides and iid in overrides:
             a = Asset.model_validate({**a.model_dump(), **overrides[iid]})
         assets[iid] = a

@@ -16,16 +16,22 @@ order per instrument (so G4 "both sides" can never trigger):
    largest position first; reinvest in the same class, avoiding that issuer/sector.
 4. **B3**: class over max -> sell the excess pro-rata (or, for CASH, spend it) and allocate to
    classes below target. Class under min -> buy eligible instruments in that class, funded by cash
-   above the cash target, then by classes above target.
+   above the cash target, then by classes above target. Under the IPS precedence policy
+   (``risk_ceiling_overrides_class_min``) the refill stops where volatility would exceed
+   ``max(ceiling * (1 - cure_margin), current vol)``: the risk ceiling wins.
 5. **B4** (volatility over the ceiling): shift a fraction of the highest-volatility class into the
-   lowest-volatility class with room, choosing the smallest fraction on a fixed grid that reaches
-   ``ceiling * (1 - cure_margin)`` (best effort = the largest fraction).
+   lowest-volatility classes with room (CASH included: proceeds kept as cash up to its band max),
+   choosing the smallest fraction on a fixed grid that reaches ``ceiling * (1 - cure_margin)``
+   (best effort = the largest fraction). The shift first stays above the source class's band
+   minimum; under the precedence policy it may continue below it (the gate records a permitted
+   deviation), so a B4 breach can be cured fully.
 
 Buys pick eligible instruments (ACTIVE, risk_score within the client's ceiling, not excluded)
 sorted by (risk_score, current issuer weight, id) and stay within issuer/sector/class headroom.
 Positions in SUSPENDED instruments are never traded. Whatever this plans, the gate checks it like
 any other batch; if the IPS makes a complete cure impossible (e.g. a crisis volatility ceiling vs
-the equity band minimum) the improving part is approved and the breach stays open and reported.
+the equity band minimum with the precedence policy off) the improving part is approved and the
+breach stays open and reported.
 """
 
 from __future__ import annotations
@@ -48,6 +54,8 @@ from .risk_model import portfolio_volatility
 from .rules import RuleContext
 
 _B4_GRID = tuple(Decimal(k) / 10 for k in range(1, 11))
+_SCALE_STEPS = 12  # bisection steps when capping a class-min refill by the volatility ceiling
+_ABSORB_ATTEMPTS = 3  # sell-then-buy passes before a shift / rotation gives up (no change)
 
 
 class _Working:
@@ -64,6 +72,11 @@ class _Working:
         w.delta = defaultdict(lambda: ZERO, self.delta)
         w.reasons = defaultdict(list, {k: list(v) for k, v in self.reasons.items()})
         return w
+
+    def assign(self, other: _Working) -> None:
+        """Take over ``other``'s state (commit a trial copy in place)."""
+        self.cash, self.values = other.cash, other.values
+        self.delta, self.reasons = other.delta, other.reasons
 
     def valuation(self) -> Valuation:
         return Valuation(cash=self.cash, values=dict(self.values))
@@ -287,78 +300,195 @@ class CorrectivePlanner:
             weights = self._class_weights(w)
             if not weights or weights[cls] >= bands[cls].min:
                 continue
-            why = f"B3 {cls} under min"
-            investable = self._investable(w)
-            deficit = ((bands[cls].min + self.margin) - weights[cls]) * investable
-            cash_free = (weights[AssetClass.CASH] - bands[AssetClass.CASH].target) * investable
-            need = deficit if cls is AssetClass.CASH else deficit - max(cash_free, ZERO)
-            for donor in sorted(
-                (c for c in AssetClass if c is not cls and c is not AssetClass.CASH),
-                key=lambda c: (-(weights[c] - bands[c].target), list(AssetClass).index(c)),
-            ):
-                if need <= ZERO:
-                    break
-                over = (weights[donor] - bands[donor].target) * investable
-                if over <= ZERO:
-                    continue
-                members = [i for i in w.values if self.assets[i].asset_class is donor]
-                need -= self._sell_pro_rata(w, members, min(need, over), why)
-            self._buy_into_class(w, cls, deficit, why)
+            if not self.ctx.config.risk_ceiling_overrides_class_min:
+                self._raise_class(w, cls, ONE)
+                continue
+            # Precedence policy: the risk ceiling wins over the class minimum, so refill the class
+            # only as far as volatility stays <= max(target, current) (avoids buy/sell churn
+            # around the ceiling while a permitted deviation is open).
+            limit = max(self._vol_target(), self._volatility(w))
+            full = w.copy()
+            self._raise_class(full, cls, ONE)
+            if self._volatility(full) <= limit:
+                w.assign(full)
+                continue
+            lo, hi, best = ZERO, ONE, None
+            for _ in range(_SCALE_STEPS):
+                mid = (lo + hi) / 2
+                trial = w.copy()
+                self._raise_class(trial, cls, mid)
+                if self._volatility(trial) <= limit:
+                    lo, best = mid, trial
+                else:
+                    hi = mid
+            if best is not None:
+                w.assign(best)
+
+    def _raise_class(self, w: _Working, cls: AssetClass, scale: Decimal) -> None:
+        """Buy ``scale`` x the deficit of a class below its minimum (+ margin), funded by cash
+        above the cash target, then by classes above target."""
+        bands = self.ips.bands
+        weights = self._class_weights(w)
+        why = f"B3 {cls} under min"
+        investable = self._investable(w)
+        deficit = ((bands[cls].min + self.margin) - weights[cls]) * investable * scale
+        cash_free = (weights[AssetClass.CASH] - bands[AssetClass.CASH].target) * investable
+        need = deficit if cls is AssetClass.CASH else deficit - max(cash_free, ZERO)
+        for donor in sorted(
+            (c for c in AssetClass if c is not cls and c is not AssetClass.CASH),
+            key=lambda c: (-(weights[c] - bands[c].target), list(AssetClass).index(c)),
+        ):
+            if need <= ZERO:
+                break
+            over = (weights[donor] - bands[donor].target) * investable
+            if over <= ZERO:
+                continue
+            members = [i for i in w.values if self.assets[i].asset_class is donor]
+            need -= self._sell_pro_rata(w, members, min(need, over), why)
+        self._buy_into_class(w, cls, deficit, why)
 
     def _volatility(self, w: _Working) -> float:
         return portfolio_volatility(instrument_weights(w.valuation()), self.ctx.market.covariance)
 
-    def _cure_volatility(self) -> None:
-        ceiling = self.ips.max_portfolio_volatility
-        if from_float(self._volatility(self.w)) <= ceiling:
-            return
-        target = float(ceiling * (ONE - self.margin))
+    def _vol_target(self) -> float:
+        return float(self.ips.max_portfolio_volatility * (ONE - self.margin))
+
+    def _held_var(self, w: _Working, c: AssetClass) -> float | None:
+        """Value-weighted variance of the tradable positions held in class ``c`` (None: none)."""
+        pos = [(i, v) for i, v in w.values.items()
+               if self.assets[i].asset_class is c and self._tradable(i)]
+        total = sum((v for _, v in pos), ZERO)
+        if total <= ZERO:
+            return None
+        return sum(float(v / total) * self._var(i) for i, v in pos)
+
+    def _buy_var(self, c: AssetClass) -> float | None:
+        """Mean variance of the instruments a buy into ``c`` could use (CASH kept as cash: 0)."""
+        if c is AssetClass.CASH:
+            return 0.0
+        ids = [a.id for a in self.assets.values() if a.asset_class is c and self._eligible_buy(a)]
+        return sum(self._var(i) for i in ids) / len(ids) if ids else None
+
+    def _var(self, iid: str) -> float:
         cov = self.ctx.market.covariance
-        held = [c for c in AssetClass if c is not AssetClass.CASH
-                and any(self.assets[i].asset_class is c for i in self.w.values)]
-        if not held:
+        k = cov.index(iid)
+        return float(cov.matrix[k, k])
+
+    def _cure_volatility(self) -> None:
+        """B4 cure in stages of increasing intrusiveness; each stage searches the smallest grid
+        fraction reaching the target on top of the previous stage's fullest result:
+
+        A. shift the most volatile class into lower-volatility classes (cash included), keeping
+           the source class at or above its band minimum (+ margin);
+        B. rotate *within* each class from more to less volatile eligible instruments (e.g. long
+           to short G-Secs) — class weights, hence B3, are unchanged;
+        C. only under the IPS precedence policy: continue the class shift below the source's band
+           minimum (the gate records a permitted deviation).
+        """
+        start_vol = self._volatility(self.w)
+        if from_float(start_vol) <= self.ips.max_portfolio_volatility:
             return
-
-        def class_var(c: AssetClass) -> float:
-            ids = [i for i in self.assets if self.assets[i].asset_class is c]
-            return max(float(cov.matrix[cov.index(i), cov.index(i)]) for i in ids)
-
-        source = max(held, key=lambda c: (class_var(c), -list(AssetClass).index(c)))
-        sinks = sorted((c for c in AssetClass if c is not AssetClass.CASH and c is not source),
-                       key=lambda c: (class_var(c), list(AssetClass).index(c)))
+        held_var = {c: v for c in AssetClass if c is not AssetClass.CASH
+                    and (v := self._held_var(self.w, c)) is not None}
+        if not held_var or not self._class_weights(self.w):
+            return
+        order = list(AssetClass).index
+        source = max(held_var, key=lambda c: (held_var[c], -order(c)))
+        # Sinks: classes whose buyable instruments are less volatile than what is sold, lowest
+        # first; CASH (proceeds kept as cash, up to its band max) has zero variance.
+        buy_var = {c: v for c in AssetClass if c is not source
+                   and (v := self._buy_var(c)) is not None and v < held_var[source]}
+        sinks = sorted(buy_var, key=lambda c: (buy_var[c], order(c)))
         why = f"B4 volatility over ceiling (shift out of {source})"
-        weights = self._class_weights(self.w)
-        if not weights:
-            return
-        # Never push the source class below its band minimum (+ margin): that would be a new
-        # B3 breach and the gate would refuse the batch.
         floor = self.ips.bands[source].min + self.margin
-        max_shift = max(ZERO, (weights[source] - floor) * self._investable(self.w))
-        best: _Working | None = None
-        for f in _B4_GRID:
-            trial = self._shift(source, sinks, f * max_shift, why)
-            best = trial
-            if self._volatility(trial) <= target:
-                break
-        if best is not None:
-            self.w = best
+
+        def in_band(base: _Working, f: Decimal) -> _Working:
+            room = max(ZERO, (self._class_weights(base)[source] - floor) * self._investable(base))
+            return self._shift(base, source, sinks, f * room, why)
+
+        def below_min(base: _Working, f: Decimal) -> _Working:
+            value = self._class_value(base, source)
+            return self._shift(base, source, sinks, f * value, why)
+
+        stages: list[Callable[[_Working, Decimal], _Working]] = [in_band, self._rotate]
+        if self.ctx.config.risk_ceiling_overrides_class_min:
+            stages.append(below_min)
+        target = self._vol_target()
+        base = self.w
+        best, best_vol = self.w, start_vol  # best effort: never worse than doing nothing
+        for stage in stages:
+            for f in _B4_GRID:
+                trial = stage(base, f)
+                vol = self._volatility(trial)
+                if vol <= target:
+                    self.w = trial
+                    return
+                if vol < best_vol:
+                    best, best_vol = trial, vol
+            base = trial  # f = 1: the fullest version of this stage
+        self.w = best
+
+    def _rotate(self, base: _Working, frac: Decimal) -> _Working:
+        """Within each held class (most volatile first), sell ``frac`` of every position more
+        volatile than the class's least volatile eligible instrument and buy the least volatile
+        eligible instruments of the same class (within headroom), selling only what they absorb."""
+        trial = base.copy()
+        order = list(AssetClass).index
+        held_var = {c: v for c in AssetClass if c is not AssetClass.CASH
+                    and (v := self._held_var(trial, c)) is not None}
+        for cls in sorted(held_var, key=lambda c: (-held_var[c], order(c))):
+            sinks = sorted((a for a in self.assets.values()
+                            if a.asset_class is cls and self._eligible_buy(a)),
+                           key=lambda a: (self._var(a.id), a.id))
+            if not sinks:
+                continue
+            floor_var = self._var(sinks[0].id)
+            sources = [i for i in sorted(trial.values) if self.assets[i].asset_class is cls
+                       and self._tradable(i) and self._var(i) > floor_var]
+            if not sources:
+                continue
+            least_source_var = min(self._var(i) for i in sources)
+            targets = [a for a in sinks if self._var(a.id) < least_source_var]
+            why = f"B4 volatility over ceiling (rotate {cls} to lower volatility)"
+            amount = frac * sum((trial.values[i] for i in sources), ZERO)
+            for _ in range(_ABSORB_ATTEMPTS):
+                attempt = trial.copy()
+                sold = self._sell_pro_rata(attempt, sources, amount, why)
+                bought = ZERO
+                for a in targets:
+                    bought += attempt.buy(a.id, min(sold - bought, self._headroom(attempt, a)),
+                                          why)
+                if sold - bought <= ONE:  # absorbed (within a rupee)
+                    trial = attempt
+                    break
+                amount = bought  # retry selling only what the targets took
+            # not absorbed: leave this class unchanged (stray proceeds would push cash over max)
+        return trial
 
     def _shift(
-        self, source: AssetClass, sinks: Sequence[AssetClass], amount: Decimal, why: str
+        self, base: _Working, source: AssetClass, sinks: Sequence[AssetClass], amount: Decimal,
+        why: str,
     ) -> _Working:
         """Sell ``amount`` of ``source`` pro-rata and buy ``sinks`` with it, selling only what the
-        sinks can absorb (unspent proceeds would push cash over its band max)."""
-        for _ in range(2):
-            trial = self.w.copy()
+        sinks can absorb (unspent proceeds would push cash over its band max). The CASH sink
+        absorbs proceeds by keeping them, up to its band max (- margin)."""
+        bands = self.ips.bands
+        cash_room = max(ZERO, (bands[AssetClass.CASH].max - self.margin) * self._investable(base)
+                        - self._class_value(base, AssetClass.CASH))
+        for _ in range(_ABSORB_ATTEMPTS):
+            trial = base.copy()
             members = [i for i in trial.values if self.assets[i].asset_class is source]
             sold = self._sell_pro_rata(trial, members, amount, why)
             bought = ZERO
             for sink in sinks:
-                bought += self._buy_into_class(trial, sink, sold - bought, why)
+                if sink is AssetClass.CASH:
+                    bought += min(sold - bought, cash_room)
+                else:
+                    bought += self._buy_into_class(trial, sink, sold - bought, why)
             if sold - bought <= ONE:  # absorbed (within a rupee)
                 return trial
             amount = bought  # retry selling only what the sinks took
-        return trial
+        return base.copy()  # not absorbed: no shift (stray proceeds would push cash over max)
 
     # --- entry point ------------------------------------------------------------------------
 

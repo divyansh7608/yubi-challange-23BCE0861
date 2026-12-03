@@ -163,6 +163,13 @@ compliance:
   price_buffer: 0.02           # cash projection: buys at close*(1+b), sells at close*(1-b)
   cure_margin: 0.01            # monitor aims at limit - margin when curing
   vol_tolerance: 1.0e-9        # B4 float comparison tolerance
+  # IPS precedence when B4 and B3 conflict (e.g. a crisis: cutting volatility needs equity below
+  # its band minimum). true = the risk ceiling wins, ONLY for the monitor's forced cures
+  # (gate.review_forced): a batch may worsen a B3 class-minimum measure iff it strictly reduces
+  # the B4 measure and worsens no other measure. Recorded as a permitted deviation (gate decision
+  # + permitted_deviations.jsonl) and closed by the monitor once the class is back within band.
+  # Agent proposals (gate.review) never get this exception.
+  risk_ceiling_overrides_class_min: true
   risk_model:                  # B4 covariance: trailing sample, config prior while history is short
     lookback_days: 63
     min_history_days: 20

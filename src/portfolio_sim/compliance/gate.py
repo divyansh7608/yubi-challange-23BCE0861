@@ -51,20 +51,41 @@ So the passing set is [0, min b], pass/fail is a threshold in q, and binary sear
 exact maximum. (Float rounding in B4 is absorbed by ``vol_tolerance``.) Each accepted quantity is
 still re-checked, so even if the assumption failed the only consequence would be a smaller
 approved trade — never an unsafe approval. A Hypothesis test checks the monotonicity directly.
+
+IPS precedence: risk ceiling over class minimum (``risk_ceiling_overrides_class_min``)
+---------------------------------------------------------------------------------------
+In a crisis, curing a B4 (volatility) breach can require taking an asset class below its B3
+minimum; without a precedence rule the gate refuses to worsen B3 and B4 stays open. With the
+policy on, **only** in ``review_forced`` and only for an account already in B4 breach, a batch
+whose *only* violations are B3 ``class:min`` worsenings passes iff it strictly reduces the B4
+measure. Every hard rule, B1, B2, B3 ``class:max`` and B5 still apply unchanged, and
+``review`` (agents) never gets the exception. The approved batch's decision lists each such
+measure as a :class:`PermittedDeviation`; the monitor tracks it until the class is back in band.
+The pass set is then no longer guaranteed to be one interval in q, so the binary search may
+return a smaller passing quantity than the true maximum — still always a passing (safe) one.
 """
 
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from decimal import Decimal
 
 from portfolio_sim.domain import ApprovedOrder, Client, Order, Portfolio, Side
+from portfolio_sim.domain.money import ZERO
 
 from .config import ComplianceConfig
 from .context import AccountContext, MarketContext, reserve_required
 from .projection import ProjectedState, canonical_order, project, state_of
-from .rules import H7Liquidity, Rule, RuleContext, default_rules
-from .violations import GateDecision, Rejection, Repair, RuleKind, Violation
+from .rules import BandRule, H7Liquidity, Rule, RuleContext, default_rules
+from .violations import (
+    GateDecision,
+    PermittedDeviation,
+    Rejection,
+    Repair,
+    RuleKind,
+    Violation,
+)
 
 
 def with_quantity(order: Order, quantity: int) -> Order:
@@ -102,19 +123,73 @@ class BatchEvaluator:
             forced=forced,
         )
 
+        rules_by_id = {r.rule_id: r for r in self.rules}
+        b3, b4 = rules_by_id.get("B3"), rules_by_id.get("B4")
+        self._b3 = b3 if isinstance(b3, BandRule) else None
+        self._b4 = b4 if isinstance(b4, BandRule) else None
+        self._b4_before = ZERO
+        if forced and config.risk_ceiling_overrides_class_min and self._b3 and self._b4:
+            self._b4_before = self._b4.measures(before, client, self.ctx).get("portfolio", ZERO)
+        # The precedence exception exists only for forced reviews of an account in B4 breach.
+        self._may_deviate = self._b4_before > self._b4_tol
+
+    @property
+    def _b4_tol(self) -> Decimal:
+        return self._b4.tolerance(self.ctx) if self._b4 is not None else ZERO
+
     def project(self, orders: Iterable[Order]) -> ProjectedState:
         """Projected state after ``orders`` (sells first)."""
         return project(self.before, orders, self.market.state, self.config)
 
-    def violations(self, orders: Iterable[Order]) -> list[Violation]:
-        """Every violation the batch would cause (empty = the batch passes)."""
+    def assess(self, orders: Iterable[Order]) -> tuple[list[Violation], list[Violation]]:
+        """``(violations, permitted)`` for the batch. ``permitted`` is non-empty only under the
+        IPS precedence policy: every violation found is a B3 ``class:min`` worsening and the batch
+        strictly reduces the B4 measure (forced reviews of an account in B4 breach only)."""
         after = self.project(orders)
-        return [v for r in self.rules for v in r.check(self.before, after, self.client, self.ctx)]
+        found = [v for r in self.rules for v in r.check(self.before, after, self.client, self.ctx)]
+        if found and self._may_deviate and all(is_class_min(v) for v in found):
+            assert self._b4 is not None
+            b4_after = self._b4.measures(after, self.client, self.ctx).get("portfolio", ZERO)
+            if b4_after + self._b4_tol < self._b4_before:
+                return [], found
+        return found, []
+
+    def violations(self, orders: Iterable[Order]) -> list[Violation]:
+        """Every violation the batch would cause, net of permitted deviations (empty = passes)."""
+        return self.assess(orders)[0]
 
     def passes(self, orders: Iterable[Order]) -> bool:
-        """True iff the batch causes no violation (stops at the first failing rule)."""
-        after = self.project(orders)
+        """True iff the batch causes no (unpermitted) violation."""
+        if self._may_deviate:
+            return not self.assess(orders)[0]
+        after = self.project(orders)  # fast path: stop at the first failing rule
         return not any(r.check(self.before, after, self.client, self.ctx) for r in self.rules)
+
+    def deviations(self, orders: Sequence[Order], permitted: Sequence[Violation]
+                   ) -> list[PermittedDeviation]:
+        """Records of the permitted B3 deviations of an approved batch."""
+        if not permitted:
+            return []
+        assert self._b3 is not None and self._b4 is not None
+        after = self.project(orders)
+        mb = self._b3.measures(self.before, self.client, self.ctx)
+        ma = self._b3.measures(after, self.client, self.ctx)
+        b4_after = self._b4.measures(after, self.client, self.ctx).get("portfolio", ZERO)
+        return [
+            PermittedDeviation(
+                client_id=self.client.client_id, rule_id=v.rule_id, key=v.key,
+                day=self.market.day, measure_before=mb.get(v.key, ZERO),
+                measure_after=ma.get(v.key, ZERO),
+                reason=(f"{v.reason}; permitted: risk ceiling (B4) overrides class minimum, "
+                        f"B4 excess {self._b4_before:.6f} -> {b4_after:.6f}"),
+            )
+            for v in sorted(permitted, key=lambda x: (x.rule_id, x.key))
+        ]
+
+
+def is_class_min(v: Violation) -> bool:
+    """True for a B3 class-minimum violation (the only kind the precedence policy may permit)."""
+    return v.rule_id == "B3" and v.key.endswith(":min")
 
 
 def max_passing_quantity(evaluator: BatchEvaluator, prefix: Sequence[Order], order: Order) -> int:
@@ -336,9 +411,10 @@ class ComplianceGate:
                     reasons = (*notes.pop(o.order_id, []), *found)
                     rejected.append(Rejection(order=originals[o.order_id], violations=reasons))
 
-        final = evaluator.violations(accepted)
+        final, permitted = evaluator.assess(accepted)
         if final:  # pragma: no cover - would be a gate bug
             raise AssertionError(f"gate approved a violating batch: {final}")
+        deviations = evaluator.deviations(accepted, permitted)
 
         approved: list[ApprovedOrder] = []
         repaired: list[Repair] = []
@@ -368,6 +444,7 @@ class ComplianceGate:
             approved=tuple(approved),
             repaired=tuple(repaired),
             rejected=tuple(sorted(rejected, key=_rejection_key)),
+            permitted_deviations=tuple(deviations),
         )
         self._audit.append(decision)
         return decision

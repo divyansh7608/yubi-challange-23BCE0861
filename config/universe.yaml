@@ -9,128 +9,143 @@
 #             bonds: rates = -modified duration, credit = -spread duration
 #
 # Risk score: cash 1; G-Secs 1-2; AAA 2, AA 3, BBB 4; equities large 3 / mid 4 / small 5; gold 3.
+#
+# Liquidity (avg_daily_volume, units/day) — DERIVED, not chosen per instrument:
+#   avg_daily_volume = round(V_tier / initial price), with V_tier the instrument's typical daily
+#   traded value in INR crore (1 crore = 1e7):
+#     liquid fund 1000 | G-Sec 500 | SDL 200 | corp AAA 100, AA 50, BBB 20
+#     equity large-cap 200, mid-cap 100, small-cap 50 | gold ETF 100
+#   Relative order follows the Indian market (sovereign & liquid fund most liquid; credit quality
+#   and market cap drive liquidity). Sizing rule: H7 lets the whole firm trade adv_max_fraction
+#   (10%) of V_tier per instrument per day, which must cover the firm's peak single-instrument
+#   demand — full onboarding of the default 50 clients (~INR 80-95 crore AUM) — in ONE day, well
+#   inside the cure window K=3. Measured peak day-0 demand per instrument over 8 seeds: G-Sec/SDL
+#   ~6.7 cr, AAA ~3.2 cr, AA ~2 cr, BBB ~0.8 cr, large-cap ~2.9 cr, mid/small-cap ~1.6 cr, gold
+#   ~3.8 cr; the 10% allowances (G-Sec 50, SDL 20, AAA 10, AA 5, BBB 2, equity 20/10/5, gold 10 cr)
+#   leave >= 2.4x headroom. If the population (count or wealth) grows, scale V_tier with firm
+#   AUM rather than loosening adv_max_fraction.
 
 instruments:
   # --- Cash / liquid fund -------------------------------------------------------------------
   - {id: LIQUID_FUND, name: Liquid Fund, asset_class: cash, sector: CASH, issuer: LIQUID_AMC,
-     risk_score: 1, avg_daily_volume: 5000000,
+     risk_score: 1, avg_daily_volume: 10000000,
      dynamics: {price: 1000, drift: 0.065, idio_vol: 0.001, loadings: {rates: -0.1}}}
 
   # --- Government bonds ---------------------------------------------------------------------
   - {id: GSEC_2Y, name: G-Sec 2Y, asset_class: govt_bond, sector: SOVEREIGN, issuer: GOI,
-     risk_score: 1, rating: SOV, avg_daily_volume: 1000000,
+     risk_score: 1, rating: SOV, avg_daily_volume: 50000000,
      dynamics: {price: 100, drift: 0.068, idio_vol: 0.003, loadings: {rates: -1.8}}}
   - {id: GSEC_5Y, name: G-Sec 5Y, asset_class: govt_bond, sector: SOVEREIGN, issuer: GOI,
-     risk_score: 1, rating: SOV, avg_daily_volume: 1000000,
+     risk_score: 1, rating: SOV, avg_daily_volume: 50000000,
      dynamics: {price: 100, drift: 0.070, idio_vol: 0.004, loadings: {rates: -4.2}}}
   - {id: GSEC_10Y, name: G-Sec 10Y, asset_class: govt_bond, sector: SOVEREIGN, issuer: GOI,
-     risk_score: 2, rating: SOV, avg_daily_volume: 1000000,
+     risk_score: 2, rating: SOV, avg_daily_volume: 50000000,
      dynamics: {price: 100, drift: 0.072, idio_vol: 0.005, loadings: {rates: -7.0}}}
   - {id: SDL_10Y, name: State Development Loan 10Y, asset_class: govt_bond, sector: SUB_SOVEREIGN,
-     issuer: STATE_GOVTS, risk_score: 2, rating: SOV, avg_daily_volume: 400000,
+     issuer: STATE_GOVTS, risk_score: 2, rating: SOV, avg_daily_volume: 20000000,
      dynamics: {price: 100, drift: 0.075, idio_vol: 0.006, loadings: {rates: -6.8}}}
 
   # --- Corporate bonds (issuers overlap with equities, so issuer limits span both) ----------
   - {id: AAA_CORP_1, name: BankCo AAA Bond, asset_class: corp_bond, sector: FINANCIALS,
-     issuer: BANKCO, risk_score: 2, rating: AAA, avg_daily_volume: 50000,
+     issuer: BANKCO, risk_score: 2, rating: AAA, avg_daily_volume: 10000000,
      dynamics: {price: 100, drift: 0.078, idio_vol: 0.006,
                 loadings: {market: 0.02, rates: -4.0, credit: -3.5}}}
   - {id: AAA_CORP_2, name: PowerGrid AAA Bond, asset_class: corp_bond, sector: ENERGY,
-     issuer: POWERGRID, risk_score: 2, rating: AAA, avg_daily_volume: 50000,
+     issuer: POWERGRID, risk_score: 2, rating: AAA, avg_daily_volume: 10000000,
      dynamics: {price: 100, drift: 0.077, idio_vol: 0.006,
                 loadings: {market: 0.02, rates: -4.5, credit: -3.5}}}
   - {id: AAA_CORP_3, name: OilGas AAA Bond, asset_class: corp_bond, sector: ENERGY,
-     issuer: OILGAS, risk_score: 2, rating: AAA, avg_daily_volume: 50000,
+     issuer: OILGAS, risk_score: 2, rating: AAA, avg_daily_volume: 10000000,
      dynamics: {price: 100, drift: 0.078, idio_vol: 0.006,
                 loadings: {market: 0.02, rates: -3.8, credit: -3.5}}}
   - {id: AA_CORP_1, name: LendCo AA Bond, asset_class: corp_bond, sector: FINANCIALS,
-     issuer: LENDCO, risk_score: 3, rating: AA, avg_daily_volume: 30000,
+     issuer: LENDCO, risk_score: 3, rating: AA, avg_daily_volume: 5000000,
      dynamics: {price: 100, drift: 0.085, idio_vol: 0.010,
                 loadings: {market: 0.05, rates: -3.5, credit: -3.5}}}
   - {id: AA_CORP_2, name: AutoMaker AA Bond, asset_class: corp_bond, sector: AUTO,
-     issuer: AUTOMAKER, risk_score: 3, rating: AA, avg_daily_volume: 30000,
+     issuer: AUTOMAKER, risk_score: 3, rating: AA, avg_daily_volume: 5000000,
      dynamics: {price: 100, drift: 0.086, idio_vol: 0.010,
                 loadings: {market: 0.05, rates: -3.2, credit: -3.5}}}
   - {id: AA_CORP_3, name: ConsumerCo AA Bond, asset_class: corp_bond, sector: FMCG,
-     issuer: CONSUMERCO, risk_score: 3, rating: AA, avg_daily_volume: 30000,
+     issuer: CONSUMERCO, risk_score: 3, rating: AA, avg_daily_volume: 5000000,
      dynamics: {price: 100, drift: 0.084, idio_vol: 0.010,
                 loadings: {market: 0.05, rates: -3.6, credit: -3.5}}}
   - {id: BBB_CORP_1, name: SteelCo BBB Bond, asset_class: corp_bond, sector: METALS,
-     issuer: STEELCO, risk_score: 4, rating: BBB, avg_daily_volume: 15000,
+     issuer: STEELCO, risk_score: 4, rating: BBB, avg_daily_volume: 2000000,
      dynamics: {price: 100, drift: 0.105, idio_vol: 0.020,
                 loadings: {market: 0.12, rates: -3.0, credit: -4.0}}}
   - {id: BBB_CORP_2, name: SolarX BBB Bond, asset_class: corp_bond, sector: ENERGY,
-     issuer: SOLARX, risk_score: 4, rating: BBB, avg_daily_volume: 15000,
+     issuer: SOLARX, risk_score: 4, rating: BBB, avg_daily_volume: 2000000,
      dynamics: {price: 100, drift: 0.108, idio_vol: 0.022,
                 loadings: {market: 0.12, rates: -2.8, credit: -4.0}}}
   - {id: BBB_CORP_3, name: EVMotors BBB Bond, asset_class: corp_bond, sector: AUTO,
-     issuer: EVMOTORS, risk_score: 4, rating: BBB, avg_daily_volume: 15000,
+     issuer: EVMOTORS, risk_score: 4, rating: BBB, avg_daily_volume: 2000000,
      dynamics: {price: 100, drift: 0.110, idio_vol: 0.024,
                 loadings: {market: 0.12, rates: -2.5, credit: -4.0}}}
 
   # --- Equities (20, 8 sectors); market betas average ~1 ------------------------------------
   - {id: BANKCO_EQ, name: BankCo, asset_class: equity, sector: FINANCIALS, issuer: BANKCO,
-     risk_score: 3, market_cap: large, avg_daily_volume: 500000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 1250000,
      dynamics: {price: 1600, idio_vol: 0.20, loadings: {market: 1.10, rates: -1.5, credit: -1.0}}}
   - {id: LENDCO_EQ, name: LendCo, asset_class: equity, sector: FINANCIALS, issuer: LENDCO,
-     risk_score: 4, market_cap: mid, avg_daily_volume: 200000,
+     risk_score: 4, market_cap: mid, avg_daily_volume: 2380952,
      dynamics: {price: 420, idio_vol: 0.28, loadings: {market: 1.20, rates: -1.5, credit: -1.5}}}
   - {id: INSURECO_EQ, name: InsureCo, asset_class: equity, sector: FINANCIALS, issuer: INSURECO,
-     risk_score: 3, market_cap: large, avg_daily_volume: 400000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 3076923,
      dynamics: {price: 650, idio_vol: 0.18, loadings: {market: 0.95, rates: -1.0, credit: -1.0}}}
   - {id: TECHSOFT_EQ, name: TechSoft, asset_class: equity, sector: IT, issuer: TECHSOFT,
-     risk_score: 3, market_cap: large, avg_daily_volume: 500000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 625000,
      dynamics: {price: 3200, idio_vol: 0.22, loadings: {market: 0.90, rates: -1.0}}}
   - {id: CODEWORKS_EQ, name: CodeWorks, asset_class: equity, sector: IT, issuer: CODEWORKS,
-     risk_score: 4, market_cap: mid, avg_daily_volume: 200000,
+     risk_score: 4, market_cap: mid, avg_daily_volume: 1136364,
      dynamics: {price: 880, idio_vol: 0.30, loadings: {market: 1.10, rates: -1.0}}}
   - {id: CLOUDNINE_EQ, name: CloudNine, asset_class: equity, sector: IT, issuer: CLOUDNINE,
-     risk_score: 5, market_cap: small, avg_daily_volume: 80000,
+     risk_score: 5, market_cap: small, avg_daily_volume: 3571429,
      dynamics: {price: 140, idio_vol: 0.40, loadings: {market: 1.25, rates: -1.5}}}
   - {id: OILGAS_EQ, name: OilGas, asset_class: equity, sector: ENERGY, issuer: OILGAS,
-     risk_score: 3, market_cap: large, avg_daily_volume: 500000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 833333,
      dynamics: {price: 2400, idio_vol: 0.22, loadings: {market: 1.00, rates: -0.5}}}
   - {id: POWERGRID_EQ, name: PowerGrid, asset_class: equity, sector: ENERGY, issuer: POWERGRID,
-     risk_score: 3, market_cap: large, avg_daily_volume: 500000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 7692308,
      dynamics: {price: 260, idio_vol: 0.16, loadings: {market: 0.75, rates: -1.5}}}
   - {id: SOLARX_EQ, name: SolarX, asset_class: equity, sector: ENERGY, issuer: SOLARX,
-     risk_score: 5, market_cap: small, avg_daily_volume: 80000,
+     risk_score: 5, market_cap: small, avg_daily_volume: 5263158,
      dynamics: {price: 95, idio_vol: 0.42, loadings: {market: 1.30, rates: -2.0, credit: -1.5}}}
   - {id: SMOKECO_EQ, name: SmokeCo, asset_class: equity, sector: TOBACCO, issuer: SMOKECO,
-     risk_score: 3, market_cap: large, avg_daily_volume: 400000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 4651163,
      dynamics: {price: 430, idio_vol: 0.18, loadings: {market: 0.70, rates: -0.5}}}
   - {id: LEAFCO_EQ, name: LeafCo, asset_class: equity, sector: TOBACCO, issuer: LEAFCO,
-     risk_score: 4, market_cap: mid, avg_daily_volume: 150000,
+     risk_score: 4, market_cap: mid, avg_daily_volume: 3225806,
      dynamics: {price: 310, idio_vol: 0.25, loadings: {market: 0.85, rates: -0.5}}}
   - {id: PHARMACO_EQ, name: PharmaCo, asset_class: equity, sector: PHARMA, issuer: PHARMACO,
-     risk_score: 3, market_cap: large, avg_daily_volume: 400000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 1739130,
      dynamics: {price: 1150, idio_vol: 0.20, loadings: {market: 0.70, rates: -0.5}}}
   - {id: GENOMIX_EQ, name: Genomix, asset_class: equity, sector: PHARMA, issuer: GENOMIX,
-     risk_score: 5, market_cap: small, avg_daily_volume: 80000,
+     risk_score: 5, market_cap: small, avg_daily_volume: 2777778,
      dynamics: {price: 180, idio_vol: 0.40, loadings: {market: 1.05, rates: -1.5}}}
   - {id: CONSUMERCO_EQ, name: ConsumerCo, asset_class: equity, sector: FMCG, issuer: CONSUMERCO,
-     risk_score: 3, market_cap: large, avg_daily_volume: 500000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 800000,
      dynamics: {price: 2500, idio_vol: 0.15, loadings: {market: 0.65, rates: -0.5}}}
   - {id: FOODWORKS_EQ, name: FoodWorks, asset_class: equity, sector: FMCG, issuer: FOODWORKS,
-     risk_score: 4, market_cap: mid, avg_daily_volume: 200000,
+     risk_score: 4, market_cap: mid, avg_daily_volume: 1785714,
      dynamics: {price: 560, idio_vol: 0.22, loadings: {market: 0.80, rates: -0.5}}}
   - {id: AUTOMAKER_EQ, name: AutoMaker, asset_class: equity, sector: AUTO, issuer: AUTOMAKER,
-     risk_score: 3, market_cap: large, avg_daily_volume: 400000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 2040816,
      dynamics: {price: 980, idio_vol: 0.24, loadings: {market: 1.15, rates: -1.0, credit: -1.0}}}
   - {id: EVMOTORS_EQ, name: EVMotors, asset_class: equity, sector: AUTO, issuer: EVMOTORS,
-     risk_score: 5, market_cap: small, avg_daily_volume: 80000,
+     risk_score: 5, market_cap: small, avg_daily_volume: 4166667,
      dynamics: {price: 120, idio_vol: 0.45, loadings: {market: 1.35, rates: -2.0, credit: -1.5}}}
   - {id: AUTOPARTS_EQ, name: AutoParts, asset_class: equity, sector: AUTO, issuer: AUTOPARTS,
-     risk_score: 4, market_cap: mid, avg_daily_volume: 150000,
+     risk_score: 4, market_cap: mid, avg_daily_volume: 2941176,
      dynamics: {price: 340, idio_vol: 0.28, loadings: {market: 1.15, rates: -1.0}}}
   - {id: STEELCO_EQ, name: SteelCo, asset_class: equity, sector: METALS, issuer: STEELCO,
-     risk_score: 3, market_cap: large, avg_daily_volume: 400000,
+     risk_score: 3, market_cap: large, avg_daily_volume: 2777778,
      dynamics: {price: 720, idio_vol: 0.28, loadings: {market: 1.20, credit: -1.0}}}
   - {id: MINERCO_EQ, name: MinerCo, asset_class: equity, sector: METALS, issuer: MINERCO,
-     risk_score: 4, market_cap: mid, avg_daily_volume: 150000,
+     risk_score: 4, market_cap: mid, avg_daily_volume: 4761905,
      dynamics: {price: 210, idio_vol: 0.32, loadings: {market: 1.25, credit: -1.0}}}
 
   # --- Gold ---------------------------------------------------------------------------------
   - {id: GOLD_ETF, name: Gold ETF, asset_class: gold, sector: GOLD, issuer: GOLD_AMC,
-     risk_score: 3, avg_daily_volume: 400000,
+     risk_score: 3, avg_daily_volume: 16666667,
      dynamics: {price: 60, idio_vol: 0.03, loadings: {gold: 1.0, market: -0.05}}}

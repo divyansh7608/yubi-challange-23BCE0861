@@ -126,12 +126,13 @@ def test_volatility_over_ceiling_reduced_without_breaking_bands() -> None:
     m0 = toy_market()
     cov = Covariance(ids=m0.covariance.ids, matrix=m0.covariance.matrix * 4.0, source="prior")
     m = MarketContext(state=m0.state, covariance=cov)
-    before, after, _ = _cure(base_portfolio(), make_client(), m)
+    before, after, d = _cure(base_portfolio(), make_client(), m)
     assert _keys(before, "B4") == {"portfolio"}
-    # Fully curing would need equity below its 25% band minimum: the improving part is applied,
-    # no band breach is created, and the remaining breach stays open (documented limitation).
+    # Fully curing needs equity below its 25% band minimum: under the shipped IPS precedence
+    # policy the risk ceiling wins and the only band left breached is the permitted deviation
+    # (policy off: see test_precedence.test_policy_off_keeps_the_class_minimum).
     assert _measure(after, "B4", "portfolio") < _measure(before, "B4", "portfolio")
-    assert _keys(after, "B3") == set()
+    assert _keys(after, "B3") == {p.key for p in d.permitted_deviations} == {"equity:min"}
 
 
 # --- cure clock ---------------------------------------------------------------------------
@@ -178,3 +179,52 @@ def test_breaches_of_other_clients_untouched_by_scan() -> None:
     other = make_client(client_id="C2")
     mon.scan(base_portfolio("C2"), other, toy_market())
     assert [b.client_id for b in mon.open_breaches()] == ["C1"]
+
+
+# --- B4 cure: cash sink and intra-class rotation ---------------------------------------------
+
+
+def _long_bonds_volatile(factor: float = 3.0) -> MarketContext:
+    """Prior covariance with the 10Y G-Sec / SDL rows scaled (long duration in a rates shock)."""
+    import numpy as np
+
+    m = toy_market()
+    ids = m.covariance.ids
+    d = np.array([factor if i in ("GSEC_10Y", "SDL_10Y") else 1.0 for i in ids])
+    return MarketContext(state=m.state, covariance=Covariance(
+        ids=ids, matrix=np.diag(d) @ m.covariance.matrix @ np.diag(d), source="prior"))
+
+
+def test_conservative_b4_cure_uses_cash_and_rotates_to_short_bonds() -> None:
+    m, client = _long_bonds_volatile(), make_client(RiskProfile.CONSERVATIVE)
+    pf = make_portfolio(170_000, {"GSEC_10Y": 3500, "SDL_10Y": 3000, "AAA_CORP_1": 900,
+                                  "AAA_CORP_2": 900})  # govt 65%, corp 18%, cash 17%
+    before, after, d = _cure(pf, client, m)
+    assert _keys(before) == {"portfolio"}
+    assert _keys(after) == set()                        # cured, no band breach created
+    assert d.rejected == () and d.permitted_deviations == ()
+    sides = {a.order.instrument_id: a.order.side for a in d.approved}
+    assert sides["GSEC_10Y"] is Side.SELL and sides["GSEC_2Y"] is Side.BUY
+    assert any("rotate govt_bond" in a.order.reason for a in d.approved)
+    bought = sum(a.order.quantity for a in d.approved if a.order.side is Side.BUY)
+    sold = sum(a.order.quantity for a in d.approved if a.order.side is Side.SELL)
+    assert sold > bought  # part of the proceeds kept as cash (the lowest-volatility sink)
+
+
+def test_b4_source_class_is_ranked_by_the_holdings_not_the_whole_universe() -> None:
+    """A very volatile instrument the client neither holds nor may buy (BBB_CORP_3 after a
+    default, say) must not make its class the B4 source: the cure sells what is volatile in the
+    portfolio (equity here), never the client's low-volatility corporate bonds."""
+    import numpy as np
+
+    m = toy_market()
+    ids = m.covariance.ids
+    d = np.array([10.0 if i == "BBB_CORP_3" else 2.0 for i in ids])
+    hot = MarketContext(state=m.state, covariance=Covariance(
+        ids=ids, matrix=np.diag(d) @ m.covariance.matrix @ np.diag(d), source="prior"))
+    before, after, dec = _cure(base_portfolio(), make_client(), hot)
+    assert _keys(before, "B4") == {"portfolio"}
+    assert _measure(after, "B4", "portfolio") < _measure(before, "B4", "portfolio")
+    sold = {a.order.instrument_id for a in dec.approved if a.order.side is Side.SELL}
+    assert "BANKCO_EQ" in sold
+    assert not any("shift out of corp_bond" in a.order.reason for a in dec.approved)

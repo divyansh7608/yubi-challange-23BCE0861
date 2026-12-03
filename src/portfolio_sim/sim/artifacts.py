@@ -28,6 +28,7 @@ ARTIFACT_FILES: tuple[str, ...] = (
     "ledger.csv",
     "execution_events.jsonl",
     "passive_breaches.jsonl",
+    "permitted_deviations.jsonl",
     "client_messages.jsonl",
     "withdrawals.jsonl",
     "agent_decisions.jsonl",
