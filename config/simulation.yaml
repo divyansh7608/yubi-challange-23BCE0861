@@ -199,6 +199,19 @@ execution:
 orchestrator:
   review_every_days: 5         # weekly review (5 trading days)
 
+# --- LLM backend (Phase 10) --------------------------------------------------------------------
+# Used by --backend llm / replay only. The endpoint comes from env vars (LLM_BASE_URL,
+# LLM_API_KEY, LLM_MODEL), never from this file. A full run has ~6000 agent decisions, so the
+# model is asked only for a subset; the rest are rule-based. CLI: --llm-clients, --llm-days,
+# --llm-max-calls (replay takes these from the record file's header).
+llm:
+  llm_clients: 3               # Portfolio Manager: first N client ids
+  llm_days: 60                 # Portfolio Manager and Analyst: days < N
+  max_calls: 1000              # Client Relations (every client's events) is bounded by this only
+  timeout_seconds: 180         # per call; CPU inference is slow
+  max_output_tokens: 900
+  fallback_warn_rate: 0.30
+
 # --- Agents (Phase 7) -------------------------------------------------------------------------
 # Parameters of the rule-based decision logic and of the deterministic Risk Officer. Generic round
 # numbers (market rules of thumb), NOT derived from the simulator's regime parameters and not tuned

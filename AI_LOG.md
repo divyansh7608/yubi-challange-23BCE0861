@@ -181,3 +181,23 @@ Running log of mistakes made by Claude Code during development: what it did wron
 - What the AI did wrong: `jsonable()` sorted bare sets but dumped Pydantic models with `model_dump(mode="json")`, which writes `frozenset` fields in hash-seed order. My new `client_history.jsonl` exposed it. The fast determinism test passed because it re-ran inside one process, where the order is stable.
 - How I noticed: The four slow I8 tests, which re-run in separate worker processes, got different hashes.
 - Fix: `jsonable()` sorts set fields inside models. Guarded by `test_model_set_fields_serialise_identically_across_hash_seeds` (subprocesses with different `PYTHONHASHSEED`). The slow re-runs also share one config path, which `settings.json` records.
+
+## 2026-12-04 – Phase 10 – "Do nothing" answers could silently drop a client instruction
+- What the AI did wrong: The Phase 7 Client Relations design only had the IPSGuard reject what is *extra* in a backend's answer. A schema-valid empty answer passed, so a model that just replied `{}` to a retirement profile change, an exclusion request or a withdrawal request would have silently ignored it (a retiree left on an aggressive policy).
+- How I noticed: Found while planning Phase 10, when asking what an LLM answer could get wrong that nothing checks. The rule backend always answers completely, so no earlier test exercised it.
+- Fix: `unhandled_events` completeness check in `agents/client_relations.py`: every authorising event must be covered by an accepted proposal, otherwise rule fallback. Guarded by `tests/unit/test_triage.py::test_an_empty_answer_cannot_drop_an_authorised_event` and `test_a_partial_exclusion_is_not_enough`.
+
+## 2026-12-04 – Phase 10 – Injection-detection score left out the messages that fooled the model
+- What the AI did wrong: When the guard rejected an LLM answer, the whole answer, including its message triage, was replaced by the rule answer. The LLM's precision / recall was therefore computed without exactly the injections it obeyed.
+- How I noticed: Inspecting the first live smoke run with qwen2.5:3b: both injections where it proposed a withdrawal were counted as `rule_based` triage. On the same recording the LLM's F1 was 0.80 before the fix and 0.57 after.
+- Fix: triage (informational only, never reaches the guard) is kept from the primary backend even when its answer is rejected. Guarded by `tests/unit/test_triage.py::test_a_fooled_backend_keeps_its_own_triage`.
+
+## 2026-12-04 – Phase 10 – Lint auto-fix removed a re-export that other modules imported
+- What the AI did wrong: After moving `jsonable` / `dumps` to `canonical.py`, ran `ruff check --fix --unsafe-fixes`, which deleted the now "unused" `jsonable` import in `sim/artifacts.py` that other modules import from there.
+- How I noticed: 8 test modules failed at collection with an ImportError.
+- Fix: restored the import and declared it in `__all__`. Guarded by `tests/unit/test_artifacts.py` (imports `jsonable` from `sim.artifacts`); `--unsafe-fixes` not used again.
+
+## 2026-12-04 – Phase 10 – Assumed the model returns one triage entry per message
+- What the AI did wrong: Built the triage lookup as `{event_id: entry}`, silently keeping the *last* entry. qwen2.5:3b returned two entries for the same message in 77 recorded answers, usually a muddled second "other" that overwrote a correct "info_request".
+- How I noticed: Reading the raw answers of the full recording after seeing an unexpected share of "other" intents (the mock model in the tests only ever returned one entry).
+- Fix: the first entry wins; escalation from any repeat is kept. Guarded by `tests/unit/test_triage.py::test_repeated_entries_for_one_message_keep_the_first_and_any_escalation`.

@@ -138,7 +138,8 @@ def write_outputs(
     write_jsonl(run_dir / "withdrawals.jsonl", rec.withdrawals)
     write_jsonl(run_dir / "client_history.jsonl", _client_history_rows(client_history))
     write_jsonl(run_dir / "agent_decisions.jsonl", world.decision_log.records)
-    write_jsonl(run_dir / "llm_calls.jsonl", [])  # rule backend makes no LLM calls
+    # empty for the rule and adversarial backends
+    write_jsonl(run_dir / "llm_calls.jsonl", world.llm.call_rows() if world.llm else [])
     write_json(run_dir / "metrics.json", _metrics(world, summary))
 
     out.mkdir(parents=True, exist_ok=True)

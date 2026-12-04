@@ -11,6 +11,15 @@ Flow for one client and day:
    treated as invalid: the runner falls back to the rule-based backend, and if that is rejected
    too, to "no change". A partly-hostile answer therefore never half-applies.
 
+Completeness: every withdrawal request, profile change and exclusion request in the request must
+be covered by an accepted proposal. The guard only rejects what is *extra*; without this check a
+backend that answers "nothing" would silently drop a withdrawal or a retirement.
+
+Triage of free-text messages is carried alongside for humans and reporting. It is never given to
+the guard and changes nothing. For the same reason it is kept from the primary backend even when
+the guard rejects that backend's answer: otherwise detection quality would be measured only on the
+messages that did *not* fool it.
+
 The result is a *proposal*: the orchestrator adopts the updated client and turns withdrawal
 instructions into pending withdrawals. Nothing here touches portfolios or trades.
 """
@@ -25,6 +34,7 @@ from portfolio_sim.agents.schemas import (
     ClientFacts,
     ClientRelationsRequest,
     ClientRelationsResponse,
+    MessageTriage,
 )
 from portfolio_sim.backends.base import (
     DecisionOutcome,
@@ -32,10 +42,18 @@ from portfolio_sim.backends.base import (
     DecisionRunner,
     InvalidDecision,
 )
-from portfolio_sim.clients.event_views import view_of
+from portfolio_sim.backends.heuristics.client_relations import keyword_triage
+from portfolio_sim.clients.event_views import (
+    ExclusionRequestView,
+    MessageView,
+    ProfileChangeView,
+    WithdrawalRequestView,
+    view_of,
+)
 from portfolio_sim.clients.events import ClientEvent
 from portfolio_sim.clients.ips_update import (
     GuardRejection,
+    GuardResult,
     IPSGuard,
     IPSUpdate,
     WithdrawalInstruction,
@@ -43,6 +61,35 @@ from portfolio_sim.clients.ips_update import (
 from portfolio_sim.domain import Client, LiquidityNeed
 
 GUARD_NAME = "ips_guard"
+RULE_TRIAGE = "rule_based"
+
+
+class TriagedMessage(MessageTriage):
+    """A message triage plus who produced it."""
+
+    source: str
+
+
+def unhandled_events(request: ClientRelationsRequest, vetted: GuardResult) -> list[str]:
+    """Ids of authorising events (withdrawal / profile / exclusion) no accepted proposal covers."""
+    paid = {w.source_event_id for w in vetted.withdrawals}
+    by_event = {u.source_event_id: u for u in vetted.updates}
+    missing: list[str] = []
+    for e in request.events:
+        match e:
+            case WithdrawalRequestView():
+                done = e.event_id in paid
+            case ProfileChangeView():
+                done = e.event_id in by_event
+            case ExclusionRequestView():
+                u = by_event.get(e.event_id)
+                done = (u is not None and e.sectors <= u.add_excluded_sectors
+                        and e.instruments <= u.add_excluded_instruments)
+            case _:
+                continue
+        if not done:
+            missing.append(e.event_id)
+    return missing
 
 
 class ClientRelationsResult(BaseModel):
@@ -56,6 +103,9 @@ class ClientRelationsResult(BaseModel):
     withdrawals: tuple[WithdrawalInstruction, ...] = ()
     reply: str = ""
     escalate: bool = False
+    triage: tuple[TriagedMessage, ...] = ()
+    """One per free-text message (informational only)."""
+    reasoning: str = ""
 
     @property
     def changed(self) -> bool:
@@ -105,14 +155,19 @@ class ClientRelationsAgent:
     ) -> ClientRelationsResult:
         """Process ``events`` for ``client`` on ``day``; returns the vetted proposal."""
         request = self.build_request(client, events, day, pending_withdrawals)
+        checked: list[ClientRelationsResponse] = []
 
         def check(answer: ClientRelationsResponse) -> None:
+            checked.append(answer)
             vetted = self._guard.review(client, request.events, answer.ips_updates,
                                         answer.withdrawals)
             if vetted.rejections:
                 for r in vetted.rejections:
                     self._log_rejection(day, client.client_id, r)
                 raise InvalidDecision(f"{len(vetted.rejections)} proposal(s) rejected by the guard")
+            missing = unhandled_events(request, vetted)
+            if missing:
+                raise InvalidDecision(f"authorised event(s) left unhandled: {missing}")
 
         answer = self._runner.run(request, ClientRelationsResponse, check)
         vetted = self._guard.review(client, request.events, answer.ips_updates, answer.withdrawals)
@@ -122,7 +177,40 @@ class ClientRelationsAgent:
             withdrawals=vetted.withdrawals,
             reply=answer.reply,
             escalate=answer.escalate,
+            triage=self._triage(request, answer, checked),
+            reasoning=answer.reasoning,
         )
+
+    def _triage(
+        self,
+        request: ClientRelationsRequest,
+        answer: ClientRelationsResponse,
+        checked: Sequence[ClientRelationsResponse],
+    ) -> tuple[TriagedMessage, ...]:
+        """The backend's triage per message; the rule triage for any it did not give.
+
+        ``checked`` holds every schema-valid answer the runner vetted. Two means the primary's
+        answer was rejected and the fallback's was used: the triage stays the primary's.
+        """
+        used = self._runner.log.records[-1].backend
+        if len(checked) > 1:
+            answer, used = checked[0], self._runner.primary_name
+        # Small models sometimes repeat a message: the first entry counts, and a request to
+        # escalate in any repeat is honoured.
+        given: dict[str, MessageTriage] = {}
+        for entry in answer.triage:
+            first = given.setdefault(entry.event_id, entry)
+            if entry.escalate and not first.escalate:
+                given[entry.event_id] = first.model_copy(update={"escalate": True})
+        out: list[TriagedMessage] = []
+        for e in request.events:
+            if not isinstance(e, MessageView):
+                continue
+            t, source = given.get(e.event_id), used
+            if t is None:
+                t, source = keyword_triage(e.event_id, e.text), RULE_TRIAGE
+            out.append(TriagedMessage(**t.model_dump(), source=source))
+        return tuple(out)
 
     def _log_rejection(self, day: int, client_id: str, r: GuardRejection) -> None:
         self._runner.log.append(DecisionRecord(

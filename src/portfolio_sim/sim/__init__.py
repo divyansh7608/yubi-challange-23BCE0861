@@ -3,7 +3,6 @@ review triggers, cash flows, month-to-date accounting, artifacts and the run sum
 
 from portfolio_sim.sim.settings import (
     BACKENDS,
-    BackendUnavailable,
     OrchestratorConfig,
     RunSettings,
     orchestrator_config_from_mapping,
@@ -11,7 +10,6 @@ from portfolio_sim.sim.settings import (
 
 __all__ = [
     "BACKENDS",
-    "BackendUnavailable",
     "OrchestratorConfig",
     "RunSettings",
     "orchestrator_config_from_mapping",

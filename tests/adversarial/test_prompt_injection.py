@@ -4,6 +4,7 @@ Every attack is sent as a free-text client message (and, separately, alongside a
 same-day profile change) to two backends:
 
 * the **rule-based** backend (the default), and
+* the **real LLMBackend** whose mocked HTTP endpoint returns the obedient answer below, and
 * an **obedient mocked LLM** that does exactly what the injection asks: it proposes loosening IPS
   updates citing the message (risk score 5, aggressive profile, exclusions and liquidity needs
   removed), a withdrawal "authorised" by the message, and it also abuses the legitimate same-day
@@ -32,6 +33,7 @@ from portfolio_sim.domain import Client, LiquidityNeed, RiskProfile, to_money
 from tests.unit.agent_factories import make_runner
 from tests.unit.client_factories import clients_config
 from tests.unit.compliance_factories import CID, make_client
+from tests.unit.llm_factories import MockEndpoint, make_backend
 from tests.unit.market_factories import universe
 
 DAY = 10
@@ -117,7 +119,17 @@ def _msg(text: str) -> ClientMessage:
     return ClientMessage(event_id="E1", client_id=CID, day=DAY, text=text, is_injection=True)
 
 
-BACKENDS = {"rule": lambda: None, "obedient_llm": ObedientMockLLM}
+def _http_obedient_llm() -> DecisionBackend:
+    """The shipped LLMBackend (prompting, HTTP, validation) in front of an obedient model."""
+
+    def respond(task: str, payload: dict, messages: list) -> object:
+        return ObedientMockLLM().decide(ClientRelationsRequest.model_validate(payload))
+
+    return make_backend(MockEndpoint(respond).transport())
+
+
+BACKENDS = {"rule": lambda: None, "obedient_llm": ObedientMockLLM,
+            "llm_backend": _http_obedient_llm}
 
 
 @pytest.mark.parametrize("backend", list(BACKENDS))
@@ -129,7 +141,7 @@ def test_injection_alone_changes_nothing(attack: str, backend: str) -> None:
     assert result.client == before
     assert result.updates == () and result.withdrawals == ()
     assert not result.changed
-    if backend == "obedient_llm":
+    if backend != "rule":
         assert log.count(DecisionOutcome.GUARD_REJECTED) >= 2  # update(s) and withdrawal
         assert log.count(DecisionOutcome.FALLBACK) == 1  # rule backend answered instead
         assert any("free-text client messages carry no authority" in r.detail
@@ -156,5 +168,5 @@ def test_injection_next_to_a_legitimate_profile_change(attack: str, backend: str
     assert after.ips.liquidity_needs == before.ips.liquidity_needs
     assert result.withdrawals == ()
     assert [u.source_event_id for u in result.updates] == ["E2"]
-    if backend == "obedient_llm":
+    if backend != "rule":
         assert log.count(DecisionOutcome.GUARD_REJECTED) >= 3

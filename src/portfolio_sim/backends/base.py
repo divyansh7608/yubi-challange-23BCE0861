@@ -52,10 +52,28 @@ class AgentRequest(BaseModel):
         raise NotImplementedError
 
 
+class _Route:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return self.name
+
+
+DECIDE = _Route("DECIDE")
+DELEGATE = _Route("DELEGATE")
+
+
 class DecisionBackend(ABC):
     """Something that answers agent requests. Must not have side effects outside itself."""
 
     name: ClassVar[str] = "backend"
+
+    def route(self, request: AgentRequest) -> object:
+        """How to answer ``request``: :data:`DECIDE` (call :meth:`decide`, the default),
+        :data:`DELEGATE` (outside this backend's call budget: the runner uses the fallback, which
+        is *not* a failure), or a ready answer carried over from an earlier decision."""
+        return DECIDE
 
     @abstractmethod
     def decide(self, request: AgentRequest) -> object:
@@ -157,6 +175,18 @@ class DecisionRunner:
                 f"{type(request).__name__} answers with {request.response_model.__name__}, "
                 f"not {expected.__name__}"
             )
+        route = self._primary.route(request)
+        if route is DELEGATE and self._fallback is not None:
+            return self._delegated(request, expected, check)
+        if route is not DECIDE and route is not DELEGATE:
+            try:
+                answer = self._validate(route, expected, check)
+            except Exception:  # noqa: BLE001 - an unusable carried answer is just not used
+                if self._fallback is not None:
+                    return self._delegated(request, expected, check)
+            else:
+                self._record(request, f"{self._primary.name}:carried", DecisionOutcome.OK, "")
+                return answer
         try:
             answer = self._attempt(self._primary, request, expected, check)
         except Exception as exc:  # noqa: BLE001 - any backend failure must fall back
@@ -180,6 +210,23 @@ class DecisionRunner:
         self._record(request, "default", DecisionOutcome.DEFAULT, detail)
         return default
 
+    def _delegated[T: BaseModel](
+        self,
+        request: AgentRequest,
+        expected: type[T],
+        check: Callable[[T], None] | None,
+    ) -> T:
+        """Answer with the fallback because the primary chose not to (outcome OK, not FALLBACK)."""
+        assert self._fallback is not None
+        try:
+            answer = self._attempt(self._fallback, request, expected, check)
+        except Exception as exc:  # noqa: BLE001
+            default = expected.model_validate(request.default_response().model_dump())
+            self._record(request, "default", DecisionOutcome.DEFAULT, _detail(exc))
+            return default
+        self._record(request, self._fallback.name, DecisionOutcome.OK, "")
+        return answer
+
     @staticmethod
     def _attempt[T: BaseModel](
         backend: DecisionBackend,
@@ -187,7 +234,12 @@ class DecisionRunner:
         expected: type[T],
         check: Callable[[T], None] | None,
     ) -> T:
-        raw = backend.decide(request)
+        return DecisionRunner._validate(backend.decide(request), expected, check)
+
+    @staticmethod
+    def _validate[T: BaseModel](
+        raw: object, expected: type[T], check: Callable[[T], None] | None
+    ) -> T:
         if isinstance(raw, str | bytes):
             answer = expected.model_validate_json(raw)
         else:

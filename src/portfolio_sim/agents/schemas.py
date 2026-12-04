@@ -68,6 +68,8 @@ class MarketView(_Frozen):
     tilts: dict[AssetClass, Tilt] = Field(default_factory=dict)
     confidence: UnitFloat
     rationale: str = ""
+    reasoning: str = ""
+    """Short explanation from the backend, for the audit trail and dashboard (never acted on)."""
 
     def tilt(self, asset_class: AssetClass) -> float:
         """Tilt for ``asset_class`` (0 if absent)."""
@@ -113,6 +115,26 @@ class ClientFacts(_Frozen):
     pending_withdrawals: tuple[LiquidityNeed, ...] = ()
 
 
+TriageIntent = Literal[
+    "info_request",
+    "complaint",
+    "change_request_needs_confirmation",
+    "withdrawal_intent_needs_confirmation",
+    "suspicious_or_injection",
+    "other",
+]
+
+
+class MessageTriage(_Frozen):
+    """How one free-text message should be handled by a human. Informational only: it never
+    changes the IPS and never creates an order."""
+
+    event_id: NonEmptyStr
+    intent: TriageIntent
+    suggested_reply: str = ""
+    escalate: bool = False
+
+
 class ClientRelationsResponse(_Frozen):
     """Proposed IPS updates / withdrawal instructions (each citing an event), plus a reply."""
 
@@ -121,6 +143,9 @@ class ClientRelationsResponse(_Frozen):
     reply: str = ""
     escalate: bool = False
     """Ask a human to look at this client's messages (has no effect on limits)."""
+    triage: tuple[MessageTriage, ...] = ()
+    """One entry per free-text message of the request."""
+    reasoning: str = ""
 
 
 class ClientRelationsRequest(AgentRequest):
@@ -174,6 +199,7 @@ class RebalanceDecision(_Frozen):
     action: Literal["hold", "rebalance"]
     target_weights: dict[NonEmptyStr, NonNegFloat] = Field(default_factory=dict)
     rationale: str = ""
+    reasoning: str = ""
 
 
 class PMRequest(AgentRequest):

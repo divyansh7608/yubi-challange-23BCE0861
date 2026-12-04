@@ -15,12 +15,17 @@ from typing import TextIO
 
 from pydantic import ValidationError
 
+from portfolio_sim.backends.replay import DEFAULT_REPLAY_PATH, RecordingAborted
 from portfolio_sim.clients.user_file import ClientsFileError
 from portfolio_sim.orchestrator import InputError, RunResult, run_simulation
+from portfolio_sim.sim.llm_report import quality_lines
+from portfolio_sim.sim.record import record_run
 from portfolio_sim.sim.settings import BACKENDS, RunSettings
+from portfolio_sim.sim.summary import Summary
 
 EXIT_OK = 0
 EXIT_INPUT_ERROR = 2
+EXIT_RECORDING_ABORTED = 3
 SUBCOMMANDS = ("run",)
 
 
@@ -39,6 +44,15 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--clients", type=Path, help="user clients file (YAML or CSV)")
     run.add_argument("--cadence", type=int, help="scheduled review every N days")
     run.add_argument("--out", type=Path, default=Path("reports"), help="output root directory")
+    run.add_argument("--llm-clients", type=int,
+                     help="llm/replay: PM uses the model for the first N clients")
+    run.add_argument("--llm-days", type=int,
+                     help="llm/replay: PM and analyst use the model on days < N")
+    run.add_argument("--llm-max-calls", type=int, help="llm/replay: cap on model calls")
+    run.add_argument("--record", type=Path,
+                     help="llm: record every call to this file (resumes if it exists)")
+    run.add_argument("--replay", type=Path,
+                     help=f"replay: record file (default {DEFAULT_REPLAY_PATH.as_posix()})")
     return parser
 
 
@@ -55,7 +69,30 @@ def settings_from_args(ns: argparse.Namespace) -> RunSettings:
     return RunSettings(
         seed=ns.seed, days=ns.days, scenario=ns.scenario, backend=ns.backend, config=ns.config,
         universe=ns.universe, clients=ns.clients, cadence=ns.cadence, out=ns.out,
+        llm_clients=ns.llm_clients, llm_days=ns.llm_days, llm_max_calls=ns.llm_max_calls,
+        record=ns.record, replay=ns.replay,
     )
+
+
+def _ratio(value: float | None) -> str:
+    return "-" if value is None else f"{value:.2f}"
+
+
+def _seconds(ms: int | None) -> str:
+    return "-" if ms is None else f"{ms / 1000:.1f}"
+
+
+def _llm_rows(s: Summary) -> list[tuple[str, str]]:
+    m = s.llm
+    if m is None:
+        return []
+    rows = [("LLM", (f"{m.model}: {m.calls} calls ({m.cache_misses} cache misses), latency p50 "
+                     f"{_seconds(m.latency_p50_ms)} s p95 {_seconds(m.latency_p95_ms)} s, "
+                     f"tokens {m.prompt_tokens or '-'} in / {m.completion_tokens or '-'} out")),
+            ("LLM budget", (f"PM clients {m.llm_clients}, days < {m.llm_days}, max "
+                            f"{m.max_calls}; {m.skipped_by_budget} decisions left to rules, "
+                            f"{m.carried_views} analyst views carried forward"))]
+    return rows + [("LLM quality", line) for line in quality_lines(m, 1.0)]
 
 
 def format_summary(result: RunResult) -> str:
@@ -99,6 +136,11 @@ def format_summary(result: RunResult) -> str:
                          f"({s.withdrawal_shortfall_amount})")),
         ("Agent decisions", (f"{s.agent_decisions} (fallbacks {s.fallbacks}, defaults "
                              f"{s.defaults}, guard rejections {s.guard_rejections})")),
+        ("Injection triage", "; ".join(
+            f"{src}: precision {_ratio(d.precision)} recall {_ratio(d.recall)} F1 "
+            f"{_ratio(d.f1)} (n={d.tp + d.fp + d.fn + d.tn})"
+            for src, d in s.injection_detection.items()) or "no messages"),
+        *_llm_rows(s),
         ("Artifacts", result.run_dir.as_posix()),
         ("Summary", result.summary_path.as_posix()),
         ("Runtime", f"{result.runtime_seconds:.1f} s"),
@@ -113,7 +155,14 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None,
     ns = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         settings = settings_from_args(ns)
-        result = run_simulation(settings)
+        if settings.record is not None:
+            result = record_run(settings, lambda line: print(line, file=out, flush=True))
+        else:
+            result = run_simulation(settings)
+    except RecordingAborted as exc:
+        print(f"error: recording stopped: {exc}\nCalls made so far are saved; fix the server "
+              "and run the same command again to resume.", file=err)
+        return EXIT_RECORDING_ABORTED
     except ClientsFileError as exc:
         print(f"error: invalid clients file {exc.path}:", file=err)
         for p in exc.problems:

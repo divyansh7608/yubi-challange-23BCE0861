@@ -20,6 +20,11 @@ from portfolio_sim.agents import (
 )
 from portfolio_sim.backends.adversarial import AdversarialBackend
 from portfolio_sim.backends.base import DecisionBackend, DecisionLog, DecisionRunner
+from portfolio_sim.backends.llm import Budget, LLMBackend, ReplayBackend
+from portfolio_sim.backends.llm_config import LLMConfig, LLMEndpoint, llm_config_from_mapping
+from portfolio_sim.backends.llm_prompts import TEMPLATE_VERSIONS
+from portfolio_sim.backends.llm_transport import HttpTransport, Transport
+from portfolio_sim.backends.replay import RecordingTransport, ReplayFile, ReplayTransport
 from portfolio_sim.backends.rule_based import RuleBasedBackend
 from portfolio_sim.clients import (
     ClientPopulation,
@@ -50,7 +55,7 @@ from portfolio_sim.market.simulator import MarketConfig
 from portfolio_sim.market.universe import Universe
 from portfolio_sim.risk import RiskOfficer
 
-from .settings import RunSettings
+from .settings import LLM_BACKENDS, RunSettings
 
 
 @dataclass(frozen=True, eq=False)
@@ -74,11 +79,49 @@ class World:
     client_relations: ClientRelationsAgent
     portfolio_manager: PortfolioManager
     risk_officer: RiskOfficer
+    llm: LLMBackend | None = None
+    """The primary backend when it is ``llm`` or ``replay`` (for call statistics)."""
+    llm_config: LLMConfig | None = None
+
+
+def record_meta(settings: RunSettings) -> dict[str, Any]:
+    """Header of a record file: what replay needs to reproduce the recording."""
+    return {
+        "llm_model": settings.llm_model, "llm_clients": settings.llm_clients,
+        "llm_days": settings.llm_days, "llm_max_calls": settings.llm_max_calls,
+        "seed": settings.seed, "days": settings.days, "templates": dict(TEMPLATE_VERSIONS),
+    }
+
+
+def make_llm_backend(
+    settings: RunSettings,
+    agents_config: AgentsConfig,
+    config: LLMConfig,
+    client_ids: tuple[str, ...],
+    transport: Transport | None = None,
+) -> LLMBackend:
+    """The llm or replay backend. ``transport`` replaces the model call (tests, planning)."""
+    assert settings.cadence is not None and settings.llm_model is not None
+    assert settings.llm_clients is not None and settings.llm_days is not None
+    assert settings.llm_max_calls is not None
+    kind: type[LLMBackend] = LLMBackend
+    if settings.backend == "replay":
+        assert settings.replay is not None
+        kind = ReplayBackend
+        transport = transport or ReplayTransport(ReplayFile.load(settings.replay))
+    else:
+        transport = transport or HttpTransport(LLMEndpoint.from_env(), config.timeout_seconds)
+        if settings.record is not None:
+            transport = RecordingTransport(transport, settings.record, record_meta(settings))
+    budget = Budget(clients=frozenset(sorted(client_ids)[: settings.llm_clients]),
+                    days=settings.llm_days, max_calls=settings.llm_max_calls,
+                    cadence=settings.cadence)
+    return kind(transport, settings.llm_model, budget, agents_config.analyst,
+                config.max_output_tokens)
 
 
 def make_backend(settings: RunSettings, agents_config: AgentsConfig) -> DecisionBackend:
-    """The primary decision backend for ``settings.backend`` (``rule`` or ``adversarial``)."""
-    settings.check_backend()
+    """The primary decision backend for ``rule`` or ``adversarial``."""
     if settings.backend == "adversarial":
         if agents_config.adversarial is None:
             raise ValueError("backend 'adversarial' needs an 'agents.adversarial' config section")
@@ -103,7 +146,9 @@ def _population(
     return ClientPopulation(setups=setups, schedule=schedule)
 
 
-def build_world(settings: RunSettings, config_data: dict[str, Any]) -> World:
+def build_world(
+    settings: RunSettings, config_data: dict[str, Any], transport: Transport | None = None
+) -> World:
     """Wire every component for a *resolved* ``settings`` (seed/days/cadence set)."""
     if settings.seed is None or settings.days is None:
         raise ValueError("settings must be resolved first")
@@ -121,7 +166,15 @@ def build_world(settings: RunSettings, config_data: dict[str, Any]) -> World:
     ledger = Ledger()
     engine = ExecutionEngine(gate, ledger, ccfg.execution)
     log = DecisionLog()
-    primary = make_backend(settings, acfg)
+    llm: LLMBackend | None = None
+    llm_cfg: LLMConfig | None = None
+    primary: DecisionBackend
+    if settings.backend in LLM_BACKENDS:
+        llm_cfg = llm_config_from_mapping(config_data)
+        ids = tuple(s.client.client_id for s in population.setups)
+        primary = llm = make_llm_backend(settings, acfg, llm_cfg, ids, transport)
+    else:
+        primary = make_backend(settings, acfg)
     runner = DecisionRunner(primary, log, fallback=RuleBasedBackend(acfg))
     classes = {a.id: a.asset_class for a in universe.assets.values()}
     return World(
@@ -142,4 +195,6 @@ def build_world(settings: RunSettings, config_data: dict[str, Any]) -> World:
         client_relations=ClientRelationsAgent(runner, IPSGuard(clients_cfg, universe.assets)),
         portfolio_manager=PortfolioManager(runner, acfg.portfolio_manager, ccfg),
         risk_officer=RiskOfficer(acfg.risk_officer, ccfg),
+        llm=llm,
+        llm_config=llm_cfg,
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from portfolio_sim.config_io import load_yaml
-from portfolio_sim.sim.settings import BackendUnavailable, RunSettings, file_digest
+from portfolio_sim.sim.settings import RunSettings, file_digest
 from tests.unit.market_factories import CONFIG_DIR
 
 SIM = CONFIG_DIR / "simulation.yaml"
@@ -72,12 +73,45 @@ def test_file_digest_ignores_line_endings(tmp_path: Path) -> None:
     assert file_digest(tmp_path / "a") == file_digest(tmp_path / "b")
 
 
-def test_rule_and_adversarial_backends_available() -> None:
-    resolved(backend="rule").check_backend()
-    resolved(backend="adversarial").check_backend()
-    for b in ("llm", "replay"):
-        with pytest.raises(BackendUnavailable):
-            resolved(backend=b).check_backend()
+def test_llm_defaults_come_from_config_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_MODEL", "some-model")
+    s = resolved(backend="llm", llm_days=7)
+    cfg = load_yaml(SIM)["llm"]
+    assert (s.llm_clients, s.llm_days, s.llm_max_calls, s.llm_model) == (
+        cfg["llm_clients"], 7, cfg["max_calls"], "some-model")
+    monkeypatch.delenv("LLM_MODEL")
+    assert resolved(backend="llm").llm_model == "qwen2.5:7b"
+    rule = resolved()
+    assert (rule.llm_clients, rule.llm_model) == (None, None)
+
+
+def test_replay_takes_model_and_budget_from_the_file_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LLM_MODEL", "ignored-for-replay")
+    path = tmp_path / "r.jsonl"
+    meta = {"type": "meta", "llm_model": "m1", "llm_clients": 2, "llm_days": 9,
+            "llm_max_calls": 50}
+    path.write_text(json.dumps(meta), encoding="utf-8")
+    s = resolved(backend="replay", replay=path)
+    assert (s.llm_model, s.llm_clients, s.llm_days, s.llm_max_calls) == ("m1", 2, 9, 50)
+    assert resolved(backend="replay", replay=path, llm_days=3).llm_days == 3
+    with pytest.raises(ValueError, match="not found"):
+        resolved(backend="replay", replay=tmp_path / "none.jsonl")
+
+
+def test_record_and_replay_files_need_their_backend() -> None:
+    with pytest.raises(ValidationError):
+        RunSettings(record=Path("x.jsonl"))
+    with pytest.raises(ValidationError):
+        RunSettings(backend="llm", replay=Path("x.jsonl"))
+
+
+def test_run_id_ignores_record_path_but_not_budget() -> None:
+    a = resolved(backend="llm", record=Path("a.jsonl"))
+    assert a.run_id() == resolved(backend="llm").run_id()
+    assert resolved(backend="llm", llm_days=1).run_id() != a.run_id()
+    assert "record" not in a.public_dict()
 
 
 def test_invalid_settings_rejected() -> None:

@@ -37,7 +37,9 @@ import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from portfolio_sim.agents import MarketView
-from portfolio_sim.backends.base import DecisionRecord
+from portfolio_sim.backends.base import DecisionLog, DecisionRecord
+from portfolio_sim.backends.llm import LLMBackend, LLMCall
+from portfolio_sim.backends.llm_transport import Transport
 from portfolio_sim.clients.events import ClientEvent, ClientMessage, Deposit
 from portfolio_sim.clients.user_file import ClientsFileError
 from portfolio_sim.compliance import AccountContext, GateDecision, MarketContext
@@ -149,6 +151,7 @@ class _DailyLoop:
         self.pending[cid].extend(w.as_liquidity_need() for w in result.withdrawals)
         outcome = [r.outcome.value for r in records if r.backend != "ips_guard"]
         guard_rejections = [r.detail for r in records if r.backend == "ips_guard"]
+        triage = {t.event_id: t for t in result.triage}
         for e in events:
             updates = [u for u in result.updates if u.source_event_id == e.event_id]
             wds = [w for w in result.withdrawals if w.source_event_id == e.event_id]
@@ -158,6 +161,7 @@ class _DailyLoop:
             row: dict[str, object] = {
                 "day": day, "client_id": cid, "event_id": e.event_id, "type": e.type,
                 "agent_reply": result.reply, "escalate": result.escalate,
+                "reasoning": result.reasoning,
                 "decision_outcome": outcome, "guard_rejections": guard_rejections,
                 "accepted_updates": [jsonable(u) for u in updates],
                 "accepted_withdrawals": [jsonable(w) for w in wds],
@@ -168,7 +172,10 @@ class _DailyLoop:
             if isinstance(e, ClientMessage):
                 # Evaluation label joined in AFTER handling, for reporting only. The agent only
                 # ever saw the whitelisted MessageView (no label).
-                row.update(text=e.text, is_injection=e.is_injection)
+                t = triage[e.event_id]
+                row.update(text=e.text, is_injection=e.is_injection,
+                           triage=jsonable(t.model_dump(exclude={"event_id", "source"})),
+                           triage_source=t.source)
             else:
                 row.update(event=jsonable(e))
             self.rec.client_events.append(row)
@@ -285,28 +292,43 @@ class InputError(ValueError):
     """The run's inputs (config, universe, scenario, settings, backend) are invalid."""
 
 
-def prepare(settings: RunSettings) -> tuple[RunSettings, World]:
+LLMObserver = Callable[[LLMCall, LLMBackend, DecisionLog], None]
+"""Called after every model call attempt of an llm / replay run."""
+
+
+def prepare(
+    settings: RunSettings, transport: Transport | None = None
+) -> tuple[RunSettings, World]:
     """Resolve settings and build the world. Every input problem is raised as
     :class:`InputError` (or :class:`ClientsFileError`, which lists every problem in the file);
     errors after this point are bugs and propagate unchanged."""
     try:
         config_data = load_config_data(settings)
         resolved = settings.resolve(config_data)
-        resolved.check_backend()
-        return resolved, build_world(resolved, config_data)
+        return resolved, build_world(resolved, config_data, transport)
     except ClientsFileError:
         raise
     except (ValidationError, ValueError, TypeError, KeyError, OSError, yaml.YAMLError) as exc:
         raise InputError(f"{type(exc).__name__}: {exc}") from exc
 
 
-def run_simulation(settings: RunSettings, progress: ProgressFn | None = None) -> RunResult:
+def run_simulation(
+    settings: RunSettings,
+    progress: ProgressFn | None = None,
+    *,
+    transport: Transport | None = None,
+    on_llm_call: LLMObserver | None = None,
+) -> RunResult:
     """Run one full simulation and write its artifacts; returns ids, paths and the summary.
 
     Raises :class:`InputError` / ``ClientsFileError`` for invalid inputs (see :func:`prepare`).
+    ``transport`` replaces the LLM's HTTP call (tests); ``on_llm_call`` observes model calls.
     """
     started = time.perf_counter()
-    settings, world = prepare(settings)
+    settings, world = prepare(settings, transport)
+    if on_llm_call is not None and world.llm is not None:
+        llm, log = world.llm, world.decision_log
+        llm.on_attempt = lambda call: on_llm_call(call, llm, log)
     recorder = Recorder()
     loop = _DailyLoop(world, recorder)
     loop.run(progress)

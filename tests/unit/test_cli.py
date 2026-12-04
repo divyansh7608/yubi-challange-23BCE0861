@@ -39,10 +39,21 @@ def test_unknown_backend_is_an_argparse_error() -> None:
     assert exc.value.code == 2
 
 
-def test_unavailable_backend_exit_2(tmp_path: Path) -> None:
-    code, out, err = run_cli("--backend", "llm", "--days", "5", "--out", str(tmp_path))
+def test_missing_replay_file_exits_2(tmp_path: Path) -> None:
+    code, out, err = run_cli("--backend", "replay", "--replay", str(tmp_path / "none.jsonl"),
+                             "--days", "5", "--out", str(tmp_path))
     assert code == EXIT_INPUT_ERROR and out == ""
-    assert "not available" in err
+    assert "none.jsonl" in err and "not found" in err
+
+
+def test_llm_arguments_map_to_settings() -> None:
+    s = settings_from_args(parse_args(["--backend", "llm", "--record", "r.jsonl",
+                                       "--llm-clients", "2", "--llm-days", "30",
+                                       "--llm-max-calls", "99"]))
+    assert (s.record, s.llm_clients, s.llm_days, s.llm_max_calls) == (
+        Path("r.jsonl"), 2, 30, 99)
+    code, _, err = run_cli("--record", "r.jsonl")
+    assert code == EXIT_INPUT_ERROR and "record needs" in err
 
 
 def test_invalid_clients_file_lists_every_problem_and_exits_2(tmp_path: Path) -> None:

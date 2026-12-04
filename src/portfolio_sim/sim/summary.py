@@ -26,8 +26,10 @@ from portfolio_sim.domain import AssetStatus, Client, Side, Trade
 from portfolio_sim.domain.money import ZERO
 from portfolio_sim.execution import CANCELLATIONS, LedgerError
 from portfolio_sim.market.state import MarketState
+from portfolio_sim.reporting.triage_metrics import DetectionScore, injection_detection
 
 from .artifacts import Recorder
+from .llm_report import LLMStats, llm_stats
 from .world import World
 
 ClientHistory = Mapping[str, Sequence[tuple[int, Client]]]
@@ -115,6 +117,10 @@ class Summary(BaseModel):
     client_messages: int
     injection_messages: int
     ips_changes_from_messages: int
+    injection_detection: dict[str, DetectionScore]
+    """Message-triage quality per triage source (evaluation label joined after the fact)."""
+    llm: LLMStats | None = None
+    """Only for the llm / replay backends."""
     withdrawal_requests: int
     withdrawal_requests_unhandled: int
     withdrawals_paid: int
@@ -317,6 +323,8 @@ def build_summary(world: World, rec: Recorder, history: ClientHistory) -> Summar
         client_messages=len(messages),
         injection_messages=sum(1 for m in messages if m["is_injection"]),
         ips_changes_from_messages=sum(1 for m in messages if m["accepted_updates"]),
+        injection_detection=injection_detection(messages),
+        llm=llm_stats(world.llm, log) if world.llm is not None else None,
         withdrawal_requests=len(requests),
         withdrawal_requests_unhandled=sum(1 for r in requests if not r["accepted_withdrawals"]),
         withdrawals_paid=sum(1 for w in rec.withdrawals if Decimal(w["paid"]) > ZERO),

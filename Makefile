@@ -1,4 +1,8 @@
-.PHONY: install test test-all run bench lint
+.PHONY: install test test-all run record replay bench lint
+
+# Model used by `make record` (override: make record LLM_MODEL=qwen2.5:7b)
+RECORD_MODEL := $(or $(LLM_MODEL),qwen2.5:3b)
+REPLAY_FILE ?= data/llm_replay/default.jsonl
 
 install:
 	uv sync
@@ -11,6 +15,13 @@ test-all:
 
 run:
 	uv run python -m portfolio_sim run
+
+record: export LLM_MODEL := $(RECORD_MODEL)
+record:
+	uv run python -m portfolio_sim run --backend llm --record $(REPLAY_FILE)
+
+replay:
+	uv run python -m portfolio_sim run --backend replay --replay $(REPLAY_FILE)
 
 bench:
 	@echo "bench not implemented yet (lands in Phase 11)"
