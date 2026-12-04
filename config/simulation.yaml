@@ -170,6 +170,11 @@ compliance:
   # + permitted_deviations.jsonl) and closed by the monitor once the class is back within band.
   # Agent proposals (gate.review) never get this exception.
   risk_ceiling_overrides_class_min: true
+  # Same precedence for hard-rule cures: selling an excluded (H1) or unsuitable (H2) holding may
+  # take THAT holding's asset class below its band minimum, e.g. when replacing it would push
+  # volatility over the ceiling. Forced cures only, the batch must reduce such a holding and
+  # worsen nothing else; recorded as a permitted deviation, like the one above.
+  hard_cure_overrides_class_min: true
   # Trend-aware B4 cure target (monitor's corrective planner only; the gate is unchanged). While
   # turbulent days keep entering the trailing window, the volatility estimate rises day after day
   # and a cure aimed just under the ceiling is breached again tomorrow. The planner aims lower by
@@ -211,6 +216,28 @@ llm:
   timeout_seconds: 180         # per call; CPU inference is slow
   max_output_tokens: 900
   fallback_warn_rate: 0.30
+
+# --- Reporting & benchmarks (Phase 11) --------------------------------------------------------
+reporting:
+  risk_free_rate: 0.065        # annual; Sharpe / Sortino. Equals the liquid fund's drift (universe)
+  run_budget_seconds: 140      # `make run` (< 3 min): main run + comparison runs; comparisons
+                               # unfinished by then are killed and the report says so
+
+bench:                         # `make bench` (rule backend)
+  first_seed: 1001             # seeds 1001.. are not used anywhere else in development
+  seeds: 20
+  scenarios:                   # name: scenario file (null = no injected events)
+    baseline: null
+    crash: config/scenarios/crash.yaml
+    rate_shock: config/scenarios/rate_shock.yaml
+    credit_event: config/scenarios/credit_event.yaml
+    suspension: config/scenarios/suspension.yaml
+  # Time budget: the two baseline strategies run only on these scenarios (the agentic system runs
+  # on all of them). Printed in benchmarks.md. Remove one here if `make bench` takes too long.
+  # (crash was dropped here: with it, and 3 timing seeds, a 20-core laptop needed 18 min.)
+  baseline_strategy_scenarios: [baseline]
+  timing_seeds: 1              # per scenario, run one at a time for the latency percentiles
+  max_workers: 12
 
 # --- Agents (Phase 7) -------------------------------------------------------------------------
 # Parameters of the rule-based decision logic and of the deterministic Risk Officer. Generic round

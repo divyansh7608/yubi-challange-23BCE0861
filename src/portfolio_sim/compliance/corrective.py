@@ -33,13 +33,6 @@ order per instrument (so G4 "both sides" can never trigger):
    shift first stays above the source class's band minimum; under the precedence policy it may
    continue below it (the gate records a permitted deviation), but only if B4 is breached before
    any planned trade — the same condition the gate applies.
-5. **B4** (volatility over the ceiling): shift a fraction of the highest-volatility class into the
-   lowest-volatility classes with room (CASH included: proceeds kept as cash up to its band max),
-   choosing the smallest fraction on a fixed grid that reaches ``ceiling * (1 - cure_margin)``
-   (best effort = the largest fraction). The shift first stays above the source class's band
-   minimum; under the precedence policy it may continue below it (the gate records a permitted
-   deviation), so a B4 breach can be cured fully.
-
 Before conversion to orders, buys are scaled down if the gate's cash projection (price buffer and
 costs) would otherwise take raw cash below the reserve.
 
@@ -49,6 +42,10 @@ Positions in SUSPENDED instruments are never traded. Whatever this plans, the ga
 any other batch; if the IPS makes a complete cure impossible (e.g. a crisis volatility ceiling vs
 the equity band minimum with the precedence policy off) the improving part is approved and the
 breach stays open and reported.
+
+These steps fix one breach at a time and can miss a cure that exists. So if the planned batch would
+fail a rule, leave a breach or fall short of its targets, :func:`plan_corrective` asks :mod:`.optimiser` for the compliant
+portfolio closest to today's and uses it only if the rule code confirms it is compliant.
 """
 
 from __future__ import annotations
@@ -60,6 +57,8 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from portfolio_sim.domain import Asset, AssetClass, AssetStatus, Client, Order, Side, from_float
 from portfolio_sim.domain.money import BPS_DIVISOR, ONE, ZERO
 
+from .gate import BatchEvaluator, banned_holdings
+from .optimiser import CureProblem
 from .projection import (
     ProjectedState,
     Valuation,
@@ -68,11 +67,12 @@ from .projection import (
     instrument_weights,
 )
 from .risk_model import portfolio_volatility
-from .rules import RuleContext
+from .rules import BandRule, HardRule, RuleContext, default_rules
 
 _B4_GRID = tuple(Decimal(k) / 10 for k in range(1, 11))
 _SCALE_STEPS = 12  # bisection steps when capping a class-min refill by the volatility ceiling
 _ABSORB_ATTEMPTS = 3  # sell-then-buy passes before a shift / rotation gives up (no change)
+_DUST = 1e-5  # optimiser weight changes below this are solver noise, not trades
 
 
 class _Working:
@@ -417,9 +417,8 @@ class CorrectivePlanner:
         self, w: _Working, cls: AssetClass, amount: Decimal, why: str
     ) -> None:
         """When the eligible instruments of ``cls`` have no issuer / sector headroom left because
-        the same issuer is held in *other* classes (e.g. its shares use up the room its bond
-        needs), swap those holdings into other issuers of their own class (class weights
-        unchanged), then buy."""
+        the same issuer or sector is held in *other* classes (e.g. its bonds use up the room its
+        shares need), free that room (:meth:`_free_room`), then buy."""
         candidates = sorted(
             (a for a in self.assets.values() if a.asset_class is cls and self._eligible_buy(a)
              and a.sector not in self.exempt),
@@ -429,24 +428,43 @@ class CorrectivePlanner:
             if amount <= ONE:
                 return
             blockers = sorted(
-                (i for i in w.values if self.assets[i].issuer == a.issuer and self._tradable(i)
-                 and self.assets[i].asset_class is not cls),
-                key=lambda i: (-w.values[i], i),
+                (i for i in w.values if self._tradable(i) and self.assets[i].asset_class is not cls
+                 and self.assets[i].sector not in self.exempt
+                 and (self.assets[i].issuer == a.issuer or self.assets[i].sector == a.sector)),
+                key=lambda i: (self.assets[i].issuer != a.issuer, -w.values[i], i),
             )
             for iid in blockers:
-                missing = min(amount, w.cash) - self._headroom(w, a)
-                if missing <= ZERO:
+                missing = amount - self._headroom(w, a)
+                if missing <= ONE:
                     break
-                other = self.assets[iid].asset_class
-                trial = w.copy()
-                sold = trial.sell(iid, missing, why)
-                placed = self._buy_into_class(trial, other, sold, why, skip_issuer=a.issuer)
-                if sold - placed > ONE:  # swap only what other issuers can absorb
-                    trial = w.copy()
-                    sold = trial.sell(iid, placed, why)
-                    self._buy_into_class(trial, other, sold, why, skip_issuer=a.issuer)
-                w.assign(trial)
+                self._free_room(w, iid, a, missing, why)
             amount -= w.buy(a.id, min(amount, self._headroom(w, a)), why)
+
+    def _free_room(
+        self, w: _Working, iid: str, wanted: Asset, amount: Decimal, why: str
+    ) -> None:
+        """Sell up to ``amount`` of ``iid``, which uses issuer / sector room ``wanted`` needs.
+
+        The proceeds go to other issuers and sectors of the same class where there is room (class
+        weights unchanged). What cannot be placed there is sold only while that class stays at or
+        above its band minimum (+ margin), and funds the purchase of ``wanted``."""
+        if iid not in w.values:
+            return
+        cls = self.assets[iid].asset_class
+
+        def replace(trial: _Working, budget: Decimal) -> Decimal:
+            return self._buy_into_class(
+                trial, cls, budget, why, skip_issuer=wanted.issuer, skip_sector=wanted.sector)
+
+        probe = w.copy()
+        placeable = replace(probe, probe.sell(iid, amount, why))
+        floor = (self.ips.bands[cls].min + self.margin) * self._investable(w)
+        spare = max(ZERO, self._class_value(w, cls) - floor)
+        trial = w.copy()
+        sold = trial.sell(iid, min(amount, placeable + spare), why)
+        replace(trial, min(placeable, sold))
+        if self._headroom(trial, wanted) > self._headroom(w, wanted):
+            w.assign(trial)
 
     def _volatility(self, w: _Working) -> float:
         return portfolio_volatility(instrument_weights(w.valuation()), self.ctx.market.covariance)
@@ -655,15 +673,13 @@ def corrective_orders(state: ProjectedState, client: Client, ctx: RuleContext) -
     return plan_corrective(state, client, ctx)[0]
 
 
-def plan_corrective(
-    state: ProjectedState, client: Client, ctx: RuleContext
-) -> tuple[list[Order], frozenset[tuple[str, str]]]:
-    """Forced orders plus the planner's IPS-conflict keys (see ``CorrectivePlanner.conflicts``)."""
-    planner = CorrectivePlanner(state, client, ctx)
-    w = planner.plan()
-    day = ctx.market.day
+def _to_orders(
+    planner: CorrectivePlanner, moves: Mapping[str, Decimal], reasons: Mapping[str, list[str]]
+) -> list[Order]:
+    """One forced order per instrument from its net value change."""
+    client, day = planner.client, planner.ctx.market.day
     orders: list[Order] = []
-    for iid, dv in sorted(_affordable(planner, w.delta).items()):
+    for iid, dv in sorted(_affordable(planner, moves).items()):
         price = planner.prices[iid]
         if dv < ZERO:
             qty = int((-dv / price).to_integral_value(rounding=ROUND_CEILING))
@@ -683,6 +699,111 @@ def plan_corrective(
             decision_day=day,
             source="monitor",
             forced=True,
-            reason="; ".join(dict.fromkeys(w.reasons[iid])),
+            reason="; ".join(dict.fromkeys(reasons[iid])),
         ))
+    return orders
+
+
+def relaxable_classes(planner: CorrectivePlanner, state: ProjectedState) -> frozenset[AssetClass]:
+    """Classes whose minimum the IPS precedence lets today's cure go below: all of them while B4
+    is breached, and the classes of tradable holdings that breach H1 / H2."""
+    cfg = planner.ctx.config
+    out: set[AssetClass] = set()
+    if cfg.risk_ceiling_overrides_class_min and planner.starts_over_ceiling:
+        out |= set(AssetClass)
+    if cfg.hard_cure_overrides_class_min:
+        banned = banned_holdings(state, planner.client, planner.ctx, default_rules())
+        out |= {planner.assets[i].asset_class for i in banned if planner._tradable(i)}
+    return frozenset(out)
+
+
+def _only_minimums(remaining: set[tuple[str, str]], relaxed: frozenset[AssetClass]) -> bool:
+    return all(r == "B3" and k in {f"{c}:min" for c in relaxed} for r, k in remaining)
+
+
+def batch_outcome(
+    state: ProjectedState, client: Client, ctx: RuleContext, orders: Sequence[Order]
+) -> tuple[bool, set[tuple[str, str]]]:
+    """``(passes, remaining)``: whether the whole batch passes the gate's rules (H7 apart: the
+    gate clips order sizes itself) and the ``(rule_id, key)`` breaches left after it, judged by
+    the same rule code the gate and monitor use."""
+    evaluator = BatchEvaluator(
+        state, client, ctx.market, ctx.account, ctx.config, default_rules(), {}, True)
+    passes = all(v.rule_id == "H7" for v in evaluator.violations(orders))
+    after = evaluator.project(orders)
+    assets = ctx.market.state.assets
+    remaining: set[tuple[str, str]] = set()
+    for rule in evaluator.rules:
+        if isinstance(rule, HardRule):
+            remaining |= {(rule.rule_id, v.key) for v in rule.passive(after, client, evaluator.ctx)
+                          if v.key not in assets
+                          or assets[v.key].status is not AssetStatus.SUSPENDED}
+        elif isinstance(rule, BandRule):
+            tol = rule.tolerance(evaluator.ctx)
+            remaining |= {(rule.rule_id, k) for k, m
+                          in rule.measures(after, client, evaluator.ctx).items() if m > tol}
+    return passes, remaining
+
+
+def _fallback_orders(
+    planner: CorrectivePlanner, state: ProjectedState, relaxable: frozenset[AssetClass]
+) -> list[Order] | None:
+    """Orders reaching a fully compliant portfolio found by :mod:`.optimiser`, or None.
+
+    Attempts, in order of preference, each as (limit margin, volatility target): the planner's own
+    targets (cure margin and trend margin); the same without the trend margin; and, only if no
+    portfolio has that much room, a quarter of the margin. At each level all bands are tried
+    first, then below the class minimums in ``relaxable`` (IPS precedence). Each
+    candidate is verified with the rule code before it is used."""
+    client, ctx = planner.client, planner.ctx
+    ips, margin = client.ips, planner.margin
+    total = state.valuation.total
+    if total <= ZERO:
+        return None  # nothing to allocate (e.g. an emptied account with a withdrawal due)
+    thin = margin / 4
+    levels = ((margin, planner._vol_target(anticipate=True)),
+              (margin, planner._vol_target()),
+              (thin, float(ips.max_portfolio_volatility * (ONE - thin))))
+    choices = (frozenset(), relaxable) if relaxable else (frozenset(),)
+    attempts = [(m, target, relax) for m, target in dict.fromkeys(levels) for relax in choices]
+    for m, vol_target, relax in attempts:
+        problem = CureProblem(state, client, ctx, float(m), relax)
+        x = problem.closest(vol_target)
+        if x is None:
+            continue
+        moves: dict[str, Decimal] = {}
+        for iid, new, old in zip(problem.ids, x, problem.w0, strict=False):
+            held = state.valuation.values.get(iid, ZERO)
+            if new <= _DUST and old > 0:
+                moves[iid] = -held  # sell out completely
+            elif abs(new - old) > _DUST:
+                moves[iid] = from_float(float(new - old)) * total
+        reasons = {i: ["cure: closest compliant portfolio"] for i in moves}
+        orders = _to_orders(planner, moves, reasons)
+        passes, remaining = batch_outcome(state, client, ctx, orders)
+        if passes and _only_minimums(remaining, relax):
+            return orders
+    return None
+
+
+def plan_corrective(
+    state: ProjectedState, client: Client, ctx: RuleContext
+) -> tuple[list[Order], frozenset[tuple[str, str]]]:
+    """Forced orders plus the planner's IPS-conflict keys (see ``CorrectivePlanner.conflicts``).
+
+    The step-by-step plan is used if its whole batch passes, leaves no breach (class minimums
+    given up under the IPS precedence apart) and reached its intended targets (no recorded conflict: a
+    capped refill that only just clears a limit is undone by the next price move). Otherwise a
+    compliant target is searched for; if none is found the step-by-step plan stands and the gate
+    approves what it can."""
+    planner = CorrectivePlanner(state, client, ctx)
+    w = planner.plan()
+    orders = _to_orders(planner, w.delta, w.reasons)
+    passes, remaining = batch_outcome(state, client, ctx, orders)
+    relaxable = relaxable_classes(planner, state)
+    if passes and not planner.conflicts and _only_minimums(remaining, relaxable):
+        return orders, frozenset(planner.conflicts)
+    better = _fallback_orders(planner, state, relaxable)
+    if better is not None:
+        return better, frozenset()  # a full cure exists: today's limit was not the IPS
     return orders, frozenset(planner.conflicts)

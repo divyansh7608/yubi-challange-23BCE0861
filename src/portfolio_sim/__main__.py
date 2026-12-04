@@ -4,4 +4,5 @@ import sys
 
 from portfolio_sim.cli import main
 
-sys.exit(main())
+if __name__ == "__main__":  # multiprocessing "spawn" re-imports modules in workers
+    sys.exit(main())

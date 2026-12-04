@@ -61,6 +61,12 @@ whose *only* violations are B3 ``class:min`` worsenings passes iff it strictly r
 measure. Every hard rule, B1, B2, B3 ``class:max`` and B5 still apply unchanged, and
 ``review`` (agents) never gets the exception. The approved batch's decision lists each such
 measure as a :class:`PermittedDeviation`; the monitor tracks it until the class is back in band.
+
+The same exception exists for hard-rule cures (``hard_cure_overrides_class_min``): in
+``review_forced`` only, a batch that *strictly reduces the quantity* of a holding breaching H1
+(excluded) or H2 (unsuitable) may worsen the ``class:min`` measure of **that holding's own asset
+class**, with no other violation. A hard rule outranks a band; the narrow key rule stops a token
+sale from excusing other classes.
 The pass set is then no longer guaranteed to be one interval in q, so the binary search may
 return a smaller passing quantity than the true maximum — still always a passing (safe) one.
 """
@@ -77,7 +83,7 @@ from portfolio_sim.domain.money import ZERO
 from .config import ComplianceConfig
 from .context import AccountContext, MarketContext, reserve_required
 from .projection import ProjectedState, canonical_order, project, state_of
-from .rules import BandRule, H7Liquidity, Rule, RuleContext, default_rules
+from .rules import BandRule, H7Liquidity, HardRule, Rule, RuleContext, default_rules
 from .violations import (
     GateDecision,
     PermittedDeviation,
@@ -93,6 +99,18 @@ def with_quantity(order: Order, quantity: int) -> Order:
     if quantity <= 0:
         raise ValueError("quantity must be > 0")
     return order.model_copy(update={"quantity": quantity})
+
+
+def banned_holdings(
+    state: ProjectedState, client: Client, ctx: RuleContext, rules: Iterable[Rule]
+) -> dict[str, str]:
+    """Held instruments that breach H1 / H2 in ``state``: instrument -> rule id (H1 first)."""
+    out: dict[str, str] = {}
+    for rule in rules:
+        if isinstance(rule, HardRule) and rule.rule_id in ("H1", "H2"):
+            for v in rule.passive(state, client, ctx):
+                out.setdefault(v.key, rule.rule_id)
+    return out
 
 
 class BatchEvaluator:
@@ -130,8 +148,11 @@ class BatchEvaluator:
         self._b4_before = ZERO
         if forced and config.risk_ceiling_overrides_class_min and self._b3 and self._b4:
             self._b4_before = self._b4.measures(before, client, self.ctx).get("portfolio", ZERO)
-        # The precedence exception exists only for forced reviews of an account in B4 breach.
-        self._may_deviate = self._b4_before > self._b4_tol
+        self._banned: dict[str, str] = {}
+        if forced and config.hard_cure_overrides_class_min and self._b3:
+            self._banned = banned_holdings(before, client, self.ctx, self.rules)
+        # Precedence exceptions exist only for forced reviews of an account breaching B4, H1 or H2.
+        self._may_deviate = self._b4_before > self._b4_tol or bool(self._banned)
 
     @property
     def _b4_tol(self) -> Decimal:
@@ -141,17 +162,28 @@ class BatchEvaluator:
         """Projected state after ``orders`` (sells first)."""
         return project(self.before, orders, self.market.state, self.config)
 
-    def assess(self, orders: Iterable[Order]) -> tuple[list[Violation], list[Violation]]:
-        """``(violations, permitted)`` for the batch. ``permitted`` is non-empty only under the
-        IPS precedence policy: every violation found is a B3 ``class:min`` worsening and the batch
-        strictly reduces the B4 measure (forced reviews of an account in B4 breach only)."""
-        after = self.project(orders)
-        found = [v for r in self.rules for v in r.check(self.before, after, self.client, self.ctx)]
-        if found and self._may_deviate and all(is_class_min(v) for v in found):
-            assert self._b4 is not None
+    def _overridden_by(self, v: Violation, after: ProjectedState) -> str | None:
+        """The rule whose cure permits violation ``v`` of the projected state ``after``, if any."""
+        if not is_class_min(v):
+            return None
+        if self._b4 is not None and self._b4_before > self._b4_tol:
             b4_after = self._b4.measures(after, self.client, self.ctx).get("portfolio", ZERO)
             if b4_after + self._b4_tol < self._b4_before:
-                return [], found
+                return "B4"
+        for iid, rule_id in sorted(self._banned.items()):
+            asset_class = self.market.state.assets[iid].asset_class
+            if after.quantity(iid) < self.before.quantity(iid) and v.key == f"{asset_class}:min":
+                return rule_id
+        return None
+
+    def assess(self, orders: Iterable[Order]) -> tuple[list[Violation], list[Violation]]:
+        """``(violations, permitted)`` for the batch. ``permitted`` is non-empty only under the
+        IPS precedence policy: every violation found is a B3 ``class:min`` worsening that either
+        a strict B4 reduction or an H1/H2 cure of that class overrides (forced reviews only)."""
+        after = self.project(orders)
+        found = [v for r in self.rules for v in r.check(self.before, after, self.client, self.ctx)]
+        if found and self._may_deviate and all(self._overridden_by(v, after) for v in found):
+            return [], found
         return found, []
 
     def violations(self, orders: Iterable[Order]) -> list[Violation]:
@@ -170,21 +202,27 @@ class BatchEvaluator:
         """Records of the permitted B3 deviations of an approved batch."""
         if not permitted:
             return []
-        assert self._b3 is not None and self._b4 is not None
+        assert self._b3 is not None
         after = self.project(orders)
         mb = self._b3.measures(self.before, self.client, self.ctx)
         ma = self._b3.measures(after, self.client, self.ctx)
-        b4_after = self._b4.measures(after, self.client, self.ctx).get("portfolio", ZERO)
-        return [
-            PermittedDeviation(
+        out: list[PermittedDeviation] = []
+        for v in sorted(permitted, key=lambda x: (x.rule_id, x.key)):
+            by = self._overridden_by(v, after)
+            assert by is not None
+            if by == "B4":
+                assert self._b4 is not None
+                b4_after = self._b4.measures(after, self.client, self.ctx).get("portfolio", ZERO)
+                why = (f"risk ceiling (B4) overrides class minimum, B4 excess "
+                       f"{self._b4_before:.6f} -> {b4_after:.6f}")
+            else:
+                why = f"{by} cure (sale of a banned holding) overrides class minimum"
+            out.append(PermittedDeviation(
                 client_id=self.client.client_id, rule_id=v.rule_id, key=v.key,
-                day=self.market.day, measure_before=mb.get(v.key, ZERO),
-                measure_after=ma.get(v.key, ZERO),
-                reason=(f"{v.reason}; permitted: risk ceiling (B4) overrides class minimum, "
-                        f"B4 excess {self._b4_before:.6f} -> {b4_after:.6f}"),
-            )
-            for v in sorted(permitted, key=lambda x: (x.rule_id, x.key))
-        ]
+                day=self.market.day, overridden_by=by, measure_before=mb.get(v.key, ZERO),
+                measure_after=ma.get(v.key, ZERO), reason=f"{v.reason}; permitted: {why}",
+            ))
+        return out
 
 
 def is_class_min(v: Violation) -> bool:

@@ -19,7 +19,8 @@ from portfolio_sim.compliance import (
     PermittedDeviation,
     default_rules,
 )
-from portfolio_sim.domain import Order, Portfolio
+from portfolio_sim.domain import Client, Order, Portfolio
+from tests.oracle.rules import Cov, Situation, batch_violations
 from tests.unit.compliance_factories import (
     BASE_HOLDINGS,
     DAY,
@@ -218,3 +219,75 @@ def test_permission_requires_b4_breach_and_strict_b4_reduction(scale: float, sol
     agent = evaluator(default_rules(), pf, client, m, forced=False)
     assert agent.assess([o.model_copy(update={"forced": False, "source": "agent"})
                          for o in orders])[1] == []
+
+
+# --- the same precedence for hard-rule cures (``hard_cure_overrides_class_min``) ---------------
+
+BANNED = {"BANKCO_EQ", "TECHSOFT_EQ"}  # selling both takes equity 37% -> 24% (minimum 25%)
+
+
+def _hard_review(client: Client, forced: bool = True, cfg: ComplianceConfig | None = None,
+                 market: MarketContext | None = None) -> GateDecision:
+    gate = ComplianceGate(cfg or ccfg())
+    review = gate.review_forced if forced else gate.review
+    return review(equity_to_bonds(forced), base_portfolio(), client, market or toy_market())
+
+
+def _oracle_says(client: Client, orders: list[Order], market: MarketContext) -> tuple[list, list]:
+    """The independent oracle's verdict on the same batch."""
+    st_ = Situation(
+        cfg=ccfg(), client=client, day=DAY, assets=market.state.assets, close=market.state.close,
+        cov=Cov(ids=market.covariance.ids, matrix=market.covariance.matrix),
+        qty=dict(BASE_HOLDINGS), cash=D(80_000))
+    permitted: list[str] = []
+    return batch_violations(st_, orders, {}, True, permitted), permitted
+
+
+def test_forced_h1_cure_may_take_its_own_class_below_minimum() -> None:
+    client = make_client(excluded_instruments=BANNED)
+    d = _hard_review(client)
+    assert d.rejected == () and d.repaired == ()
+    (dev,) = d.permitted_deviations
+    assert (dev.key, dev.overridden_by) == ("equity:min", "H1")
+    assert _oracle_says(client, equity_to_bonds(True), toy_market()) == ([], ["B3 equity:min"])
+
+
+def test_forced_h2_cure_may_take_its_own_class_below_minimum() -> None:
+    market = toy_market(overrides={i: {"risk_score": 5} for i in BANNED})
+    d = _hard_review(make_client(), market=market)
+    assert [(p.key, p.overridden_by) for p in d.permitted_deviations] == [("equity:min", "H2")]
+
+
+@pytest.mark.parametrize("case", ["agent review", "policy off", "banned holding elsewhere",
+                                  "nothing banned"])
+def test_h1_precedence_is_narrow(case: str) -> None:
+    excluded = {"banned holding elsewhere": {"GOLD_ETF"}, "nothing banned": set()}.get(
+        case, BANNED)
+    client = make_client(excluded_instruments=excluded)
+    cfg = (ccfg().model_copy(update={"hard_cure_overrides_class_min": False})
+           if case == "policy off" else None)
+    d = _hard_review(client, forced=case != "agent review", cfg=cfg)
+    assert d.permitted_deviations == ()
+    after = apply_orders(base_portfolio(), [a.order for a in d.approved], toy_market())
+    assert "equity:min" not in b3_keys(after, toy_market(), ccfg())  # the gate held the minimum
+    if case in ("banned holding elsewhere", "nothing banned"):
+        problems, permitted = _oracle_says(client, equity_to_bonds(True), toy_market())
+        assert problems == ["worsened B3 equity:min"] and permitted == []
+
+
+# --- evidence for market-move overruns ----------------------------------------------------------
+
+
+def test_only_a_complete_cure_attempt_is_counted_and_a_cancelled_fill_revokes_it() -> None:
+    client = make_client(excluded_instruments={"STEELCO_EQ"})
+    m, pf = toy_market(), base_portfolio()
+    mon, gate = ComplianceMonitor(ccfg()), ComplianceGate(ccfg())
+    mon.scan(pf, client, m)
+    decision = gate.review_forced(mon.corrective_orders(pf, client, m), pf, client, m)
+    mon.record_decision(decision.model_copy(update={"approved": decision.approved[:-1]}))
+    assert mon.open_breaches()[0].full_cure_days == 0  # not the whole planned batch
+    mon.record_decision(decision)
+    mon.record_decision(decision)  # counted once per day
+    assert mon.open_breaches()[0].full_cure_days == 1
+    mon.record_cancelled_fill(client.client_id, DAY)
+    assert mon.open_breaches()[0].full_cure_days == 0

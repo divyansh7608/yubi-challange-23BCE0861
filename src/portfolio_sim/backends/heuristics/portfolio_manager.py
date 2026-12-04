@@ -185,24 +185,57 @@ def _fit_cash_budget(req: PMRequest, alloc: dict[str, Decimal], held: dict[str, 
             alloc[i] = cur + (tgt - cur) * k
 
 
-def rebalance_decision(req: PMRequest, cfg: PortfolioManagerConfig) -> RebalanceDecision:
-    """The rule-based answer to a :class:`PMRequest`."""
-    if req.total_value <= ZERO:
-        return RebalanceDecision(action="hold", rationale="empty account")
-    targets = class_targets(req.ips, req.view, cfg)
+def ineligible_positions(req: PMRequest) -> list[str]:
+    """Held, tradable instruments the account may no longer buy (they get target 0)."""
     info = {i.instrument_id: i for i in req.instruments}
-    ineligible = sorted(
+    return sorted(
         p.instrument_id for p in req.positions
         if p.quantity != 0 and p.instrument_id in info
         and not info[p.instrument_id].eligible
         and info[p.instrument_id].status is not AssetStatus.SUSPENDED
     )
+
+
+def _weights(req: PMRequest, alloc: dict[str, Decimal]) -> dict[str, float]:
+    return {iid: float(v / req.total_value) for iid, v in sorted(alloc.items()) if v > ZERO}
+
+
+def target_allocation(
+    req: PMRequest, targets: dict[AssetClass, Decimal], cfg: PortfolioManagerConfig
+) -> dict[str, float]:
+    """Target weight per instrument for the given class targets (steps 3 and 4 above)."""
+    return _weights(req, _allocate(req, targets, cfg))
+
+
+def buy_only_allocation(
+    req: PMRequest, targets: dict[AssetClass, Decimal], cfg: PortfolioManagerConfig
+) -> dict[str, float]:
+    """Like :func:`target_allocation`, but eligible holdings are never reduced: only new cash is
+    invested towards the targets. Ineligible positions are still sold (target 0)."""
+    info = {i.instrument_id: i for i in req.instruments}
+    held = {p.instrument_id: p.value for p in req.positions if p.quantity != 0}
+    sell = set(ineligible_positions(req))
+    alloc = _allocate(req, targets, cfg)
+    new = {iid: max(v, held.get(iid, ZERO)) for iid, v in alloc.items() if iid not in sell}
+    for iid, v in held.items():
+        if iid not in sell:
+            new[iid] = max(v, new.get(iid, ZERO))
+    earmarked = min(req.reserve, max(req.cash, ZERO))
+    _fit_cash_budget(req, new, held, earmarked, req.total_value - earmarked, info)
+    return _weights(req, new)
+
+
+def rebalance_decision(req: PMRequest, cfg: PortfolioManagerConfig) -> RebalanceDecision:
+    """The rule-based answer to a :class:`PMRequest`."""
+    if req.total_value <= ZERO:
+        return RebalanceDecision(action="hold", rationale="empty account")
+    targets = class_targets(req.ips, req.view, cfg)
+    ineligible = ineligible_positions(req)
     drift = max((abs(req.class_weights.get(c, ZERO) - targets[c]) for c in AssetClass),
                 default=ONE)
     if drift <= cfg.drift_threshold and not ineligible:
         return RebalanceDecision(action="hold", rationale=f"max class drift {drift:.4f} in range")
-    alloc = _allocate(req, targets, cfg)
-    weights = {iid: float(v / req.total_value) for iid, v in sorted(alloc.items()) if v > ZERO}
+    weights = target_allocation(req, targets, cfg)
     why = f"max class drift {drift:.4f}"
     if ineligible:
         why += f"; selling ineligible {ineligible}"

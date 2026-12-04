@@ -41,15 +41,17 @@ def _passive_breach_rows(world: World) -> list[dict[str, Any]]:
         {"client_id": c.client_id, "rule_id": c.rule_id, "key": c.key,
          "opened_day": c.opened_day, "cured_day": c.cured_day, "blocked_days": c.blocked_days,
          "cure_days": c.cure_days, "conflict_days": c.conflict_days, "status": c.resolution,
-         "overdue": c.cure_days > k}
+         "full_cure_days": c.full_cure_days, "overdue": c.cure_days > k,
+         "market_move": c.cure_days > k and c.full_cure_days >= c.cure_days}
         for c in world.monitor.cure_records
     ]
     rows += [
         {"client_id": b.client_id, "rule_id": b.rule_id, "key": b.key,
          "opened_day": b.opened_day, "cured_day": None, "blocked_days": b.blocked_days,
          "cure_days": None, "conflict_days": b.conflict_days, "age_at_end": b.age(last),
-         "status": "open_at_end",
-         "overdue": b.age(last) > k}
+         "status": "open_at_end", "full_cure_days": b.full_cure_days,
+         "overdue": b.age(last) > k,
+         "market_move": b.age(last) > k and b.full_cure_days >= b.age(last)}
         for b in world.monitor.open_breaches()
     ]
     return sorted(rows, key=lambda r: (r["opened_day"], r["client_id"], r["rule_id"], r["key"]))
@@ -111,6 +113,11 @@ def write_outputs(
     write_json(run_dir / "settings.json", {
         **settings.public_dict(), "run_id": run_id, "scenario_name": world.scenario.name,
         "n_clients": len(world.population.setups),
+        # what the reporting package needs, so it never has to read a config file
+        "reporting": {
+            "risk_free_rate": world.reporting.risk_free_rate,
+            "trading_days_per_year": world.trading_days_per_year,
+        },
     })
     write_csv(run_dir / "daily_values.csv", DAILY_HEADER, rec.daily_values)
     write_jsonl(run_dir / "analyst_views.jsonl", rec.analyst_views)

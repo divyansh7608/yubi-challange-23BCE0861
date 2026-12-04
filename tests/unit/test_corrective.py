@@ -98,6 +98,25 @@ def test_issuer_room_is_freed_to_replace_an_unsuitable_bond() -> None:
     assert _keys(client, after, market) == set()
 
 
+def test_bonds_of_the_same_issuer_are_moved_to_make_room_for_replacement_stock() -> None:
+    """Phase 11.1 (seed 1019, C026): an excluded stock must be replaced by other equity, but the
+    eligible issuers' 8% room is used up by their own *bonds*, with no other corporate issuer to
+    swap into. The bonds must be sold (corp_bond stays above its minimum); without that the sale
+    breaches equity:min, the gate refuses it and H1 stayed breached for over 100 days."""
+    client = make_client(excluded_sectors={"FINANCIALS", "METALS", "TOBACCO"})
+    holdings = _holdings({"GSEC_5Y": 31, "AA_CORP_2": 6, "AA_CORP_3": 6, "AAA_CORP_2": 5.5,
+                          "AAA_CORP_3": 5.5, "STEELCO_EQ": 7, "PHARMACO_EQ": 7, "TECHSOFT_EQ": 7,
+                          "AUTOMAKER_EQ": 1, "CONSUMERCO_EQ": 1, "OILGAS_EQ": 2,
+                          "POWERGRID_EQ": 2, "GOLD_ETF": 5})
+    pf, market = make_portfolio(140_000, holdings), toy_market()
+    assert _keys(client, pf, market) == {"STEELCO_EQ"}
+    after, orders, decision = _cure(client, pf, market)
+    assert _keys(client, after, market) == set()
+    assert decision.rejected == () and decision.repaired == ()
+    assert any(o.side is Side.SELL and "CORP" in o.instrument_id for o in orders)
+    assert not any("closest compliant" in o.reason for o in orders)  # the planner itself
+
+
 @pytest.mark.parametrize("raw_cash", [1_000, 80_000])
 def test_corrective_batches_never_spend_below_zero(raw_cash: int) -> None:
     client = make_client()

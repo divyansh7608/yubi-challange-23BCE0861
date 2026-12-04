@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Portfolio run {{ run_id }}</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: #191919;
+         background: #f9f9f9; margin: 0; }
+  main { max-width: 1180px; margin: 0 auto; padding: 24px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 32px 0 8px; }
+  p, li { font-size: 13.5px; line-height: 1.5; }
+  .note { color: #666; font-size: 12.5px; }
+  .card { background: #fff; border: 1px solid #e7e7e7; border-radius: 8px; padding: 14px;
+          overflow-x: auto; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 14px; }
+  .tile { background: #fff; border: 1px solid #e7e7e7; border-radius: 8px; padding: 12px 18px;
+          min-width: 170px; }
+  .tile b { display: block; font-size: 30px; }
+  .tile span { color: #666; font-size: 12.5px; }
+  .tile.ok { border-left: 6px solid #0aac23; }
+  .tile.bad { border-left: 6px solid #dc3c3d; }
+  table { border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums;
+          width: 100%; }
+  th, td { padding: 4px 10px; border-bottom: 1px solid #e7e7e7; text-align: right; }
+  th:first-child, td:first-child, td.text, th.text { text-align: left; }
+  img { max-width: 100%; height: auto; }
+  .pair { display: flex; flex-wrap: wrap; gap: 12px; }
+  .pair > div { flex: 1 1 420px; }
+  .warn { border-left: 6px solid #fbb315; }
+</style>
+</head>
+<body>
+<main>
+<h1>Multi-agent portfolio management: run {{ run_id }}</h1>
+<p class="note">Seed {{ summary.seed }}, {{ summary.days }} trading days,
+{{ summary.n_clients }} accounts, scenario {{ summary.scenario }}, backend {{ summary.backend }},
+strategy {{ settings.strategy }}.{% if runtime_seconds is not none %} Simulation runtime
+{{ "%.1f"|format(runtime_seconds) }} s.{% endif %} Simulated market; not investment results.</p>
+
+<section id="headline">
+<div class="tiles">
+  {% for label, value in [("Active breaches", compliance.active_breaches),
+                          ("Unsuitable trades", compliance.unsuitable_trades),
+                          ("Overdue cures", compliance.overdue_cures)] %}
+  <div class="tile {{ 'ok' if value == 0 else 'bad' }}"><b>{{ value }}</b>
+    <span>{{ "&#10003;"|safe if value == 0 else "&#9888;"|safe }} {{ label }}</span></div>
+  {% endfor %}
+  <div class="tile"><b>{{ compliance.passive_breaches }}</b>
+    <span>passive breaches, max cure {{ compliance.max_cure_days }} days
+    (window {{ compliance.cure_window_days }}; overdue from market moves
+    {{ compliance.overdue_market_move }})</span></div>
+  <div class="tile"><b>{{ compliance.trades }}</b><span>trades executed</span></div>
+</div>
+<p class="note">These are the run's own counters. The independent oracle in tests/oracle
+re-checks runs separately (make test-all).</p>
+</section>
+
+{% if unavailable %}
+<div class="card warn"><p><b>Comparison unavailable:</b> {{ unavailable }}</p></div>
+{% endif %}
+{% if failures %}
+<div class="card warn"><p><b>Comparison unavailable</b> for:</p><ul>
+{% for name, reason in failures.items() %}<li>{{ name }}: {{ reason }}</li>{% endfor %}
+</ul></div>
+{% endif %}
+
+<h2>Performance by profile{% if baseline_compliance %} against baselines{% endif %}</h2>
+<div class="card">
+<table id="performance">
+<tr><th>Profile</th><th class="text">Strategy</th>
+{% for c in columns %}<th>{{ c }}</th>{% endfor %}</tr>
+{% for row in performance %}
+<tr><td>{{ row.profile }}</td><td class="text">{{ row.label }}</td>
+{% for cell in row.cells %}<td>{{ cell }}</td>{% endfor %}</tr>
+{% endfor %}
+</table>
+<p class="note">Averages over the accounts of each <b>initial</b> profile (an account whose profile changes
+mid-run stays in its starting group). Trades are per account. Time-weighted returns net of
+trading costs; deposits and withdrawals are not returns. Sharpe and Sortino use a
+{{ "%.1f"|format(settings.reporting.risk_free_rate * 100) }}% annual risk-free rate. Turnover is
+min(buys, sells) / average value. One seed: for ranges across seeds see benchmarks.md
+(make bench).</p>
+</div>
+
+<h2>Equity curves: strategies</h2>
+<div class="card"><img alt="Average account growth by strategy and profile"
+  src="data:image/png;base64,{{ images.strategies }}">
+<p class="note">Baselines are decisions run through the same risk officer, compliance gate,
+monitor and execution engine; only the portfolio manager differs.</p>
+{% if baseline_compliance %}
+<table><tr><th>Baseline</th><th>Active</th><th>Unsuitable</th><th>Passive</th><th>Overdue</th>
+<th>Forced orders</th><th>Trades</th></tr>
+{% for b in baseline_compliance %}<tr><td>{{ b.label }}</td><td>{{ b.active_breaches }}</td>
+<td>{{ b.unsuitable_trades }}</td><td>{{ b.passive_breaches }}</td><td>{{ b.overdue_cures }}</td>
+<td>{{ b.forced_orders_approved }}</td><td>{{ b.trades }}</td></tr>{% endfor %}
+</table>{% endif %}
+</div>
+
+<h2>Equity curves: every account</h2>
+<div class="card"><img alt="Growth of every account by profile"
+  src="data:image/png;base64,{{ images.accounts }}">
+<p class="note">Grouped by initial profile: a line that leaves its group is typically an account
+whose profile changed during the run.</p></div>
+
+<h2>Allocation against IPS bands (sample accounts {{ sample_clients|join(", ") }})</h2>
+<div class="card"><img alt="Asset class weights against bands"
+  src="data:image/png;base64,{{ images.allocation }}">
+<p class="note">Line: weight at the close. Shaded: IPS band; dashed: target. Weights here are
+gross, whereas the compliance rules measure cash net of the reserve earmarked for upcoming
+withdrawals, so a line can sit outside the shading without a breach.</p></div>
+
+<h2>Compliance</h2>
+<p>Proposals {{ compliance.proposals }} with {{ compliance.orders_proposed }} orders: approved
+{{ compliance.orders_approved }}, repaired (scaled down) {{ compliance.orders_repaired }},
+rejected {{ compliance.orders_rejected }}; the remainder were trimmed away by the risk officer
+before they reached the gate. Rejected only for the firm-wide liquidity limit:
+{{ compliance.capacity_limited_rejected }}. Forced corrective orders: approved
+{{ compliance.forced_orders_approved }}, rejected {{ compliance.forced_orders_rejected }}.
+Permitted deviations: {{ compliance.permitted_deviations }}
+({{ compliance.permitted_deviations_open_at_end }} open at the end).</p>
+<div class="pair">
+  <div class="card"><img alt="Rejected agent orders by rule"
+    src="data:image/png;base64,{{ images.blocked }}"></div>
+  <div class="card"><img alt="Rejected forced orders by rule"
+    src="data:image/png;base64,{{ images.forced_blocked }}"></div>
+  <div class="card"><img alt="Cure time histogram"
+    src="data:image/png;base64,{{ images.cures }}"></div>
+</div>
+<div class="card" style="margin-top:12px">
+<p><b>Overdue or still-open passive breaches: {{ compliance.slow_cures|length }}</b></p>
+{% if compliance.slow_cures %}
+<table><tr><th>Account</th><th class="text">Rule</th><th>Opened</th><th>Cure days</th>
+<th class="text">Recorded reason</th></tr>
+{% for r in compliance.slow_cures[:40] %}<tr><td>{{ r.client_id }}</td>
+<td class="text">{{ r.rule_id }} {{ r.key }}</td><td>{{ r.opened_day }}</td>
+<td>{{ r.cure_days if r.cure_days is not none else "-" }}</td>
+<td class="text">{{ r.reason }}</td></tr>{% endfor %}
+</table>
+{% if compliance.slow_cures|length > 40 %}<p class="note">First 40 shown; all are in
+passive_breaches.jsonl.</p>{% endif %}
+{% endif %}
+{% if compliance.deviation_reasons %}<p class="note">Permitted deviations:
+{{ compliance.deviation_reasons|join("; ") }}.</p>{% endif %}
+</div>
+
+<h2>Scenario comparison (rule backend, same seed)</h2>
+<div class="card">
+{% if scenarios %}
+<table id="scenarios"><tr><th>Scenario</th><th class="text">Profile</th><th>CAGR</th>
+<th>Volatility</th><th>Max drawdown</th><th>Active breaches</th><th>Passive</th>
+<th>Overdue</th></tr>
+{% for r in scenarios %}<tr><td>{{ r.scenario }}</td><td class="text">{{ r.profile }}</td>
+<td>{{ r.cagr }}</td><td>{{ r.volatility }}</td><td>{{ r.max_drawdown }}</td>
+<td>{{ r.active }}</td><td>{{ r.passive }}</td><td>{{ r.overdue }}</td></tr>{% endfor %}
+</table>
+<p class="note">Breach columns count all accounts of that scenario's run.</p>
+{% else %}<p>No scenario runs are available for this run.</p>{% endif %}
+</div>
+
+<h2>Agents</h2>
+<div class="card">
+<p>Backend {{ agents.backend }}: {{ agents.agent_decisions }} decisions, {{ agents.fallbacks }}
+fallbacks to rules, {{ agents.defaults }} safe defaults, {{ agents.guard_rejections }} IPS guard
+rejections. Injection messages: {{ agents.neutralised }} of {{ agents.injection_messages }}
+changed nothing; IPS changes caused by free-text messages: {{ agents.ips_changes_from_messages }}.
+</p>
+{% if agents.llm %}
+{% set m = agents.llm %}
+<p><b>LLM {{ m.model }}</b>: {{ m.calls }} calls ({{ m.cache_misses }} cache misses), latency p50
+{{ "%.1f"|format(m.latency_p50_ms / 1000) if m.latency_p50_ms is not none else "-" }} s, p95
+{{ "%.1f"|format(m.latency_p95_ms / 1000) if m.latency_p95_ms is not none else "-" }} s.</p>
+<p><b>Coverage:</b> the model made portfolio decisions only for the first {{ m.llm_clients }}
+accounts and only on days before {{ m.llm_days }}: {{ agents.coverage.pm_from_model }} of
+{{ agents.coverage.pm_decisions }} portfolio decisions
+({{ "%.2f"|format(agents.coverage.share * 100) }}%). Everything else was rule-based.</p>
+<table><tr><th>Agent</th><th>Model decisions</th><th>Fallback rate</th><th>Repair rate</th></tr>
+{% for task, q in m.by_agent.items() %}<tr><td>{{ task }}</td><td>{{ q.llm_decisions }}</td>
+<td>{{ q.fallback_rate|pct }}</td><td>{{ q.repair_rate|pct }}</td></tr>{% endfor %}
+</table>
+{% endif %}
+<p><b>Injection triage</b> (informational only; it never changes anything)</p>
+<table><tr><th>Messages</th><th class="text">Triage by</th><th>n</th><th>Precision</th>
+<th>Recall</th><th>F1</th></tr>
+{% for set_name, group in agents.triage.items() if group %}
+{% for who, s in group.items() %}<tr><td>{{ set_name.replace("_", " ") }}</td>
+<td class="text">{{ who }}</td><td>{{ s.n }}</td><td>{{ s.precision|ratio }}</td>
+<td>{{ s.recall|ratio }}</td><td>{{ s.f1|ratio }}</td></tr>{% endfor %}
+{% endfor %}
+</table>
+<p class="note">Each pair of rows scores the same messages. The keyword rules were written after
+seeing the simulator's message templates, so their scores are optimistic and say little about
+unseen attacks.</p>
+</div>
+</main>
+</body>
+</html>

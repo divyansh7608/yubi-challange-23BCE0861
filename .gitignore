@@ -5,7 +5,8 @@ __pycache__/
 .ruff_cache/
 .hypothesis/
 .env
-reports/
+reports/*
+!reports/benchmarks.md
 
 # Empty/unrelated local folder, not part of the project
 .dist/

@@ -45,6 +45,7 @@ from portfolio_sim.clients.user_file import ClientsFileError
 from portfolio_sim.compliance import AccountContext, GateDecision, MarketContext
 from portfolio_sim.domain import AssetClass, Client, LiquidityNeed, to_money
 from portfolio_sim.domain.money import ZERO
+from portfolio_sim.execution.events import EventKind
 from portfolio_sim.market.state import MarketState
 from portfolio_sim.sim.accounting import MonthToDate
 from portfolio_sim.sim.artifacts import Recorder, jsonable
@@ -57,6 +58,10 @@ from portfolio_sim.sim.world import World, build_world
 
 ProgressFn = Callable[[int, int], None]
 """``progress(day, n_days)`` is called after each simulated day."""
+
+StepFn = Callable[[str, float], None]
+"""``on_step(stage, seconds)``: wall time of one daily-loop stage (``review`` = one account's
+Portfolio Manager -> Risk Officer -> gate). Timings never enter the run artifacts."""
 
 _WEIGHT_DP = 6
 
@@ -76,7 +81,8 @@ class RunResult(BaseModel):
 class _DailyLoop:
     """Mutable state of one run (created per run; nothing global)."""
 
-    def __init__(self, world: World, recorder: Recorder) -> None:
+    def __init__(self, world: World, recorder: Recorder, on_step: StepFn | None = None) -> None:
+        self.on_step = on_step
         self.w = world
         self.rec = recorder
         setups = sorted(world.population.setups, key=lambda s: s.client.client_id)
@@ -109,6 +115,14 @@ class _DailyLoop:
         row.update(stage=stage, trigger=trigger)
         self.rec.gate_decisions.append(row)
 
+    def _timed[T](self, stage: str, work: Callable[[], T]) -> T:
+        if self.on_step is None:
+            return work()
+        started = time.perf_counter()
+        result = work()
+        self.on_step(stage, time.perf_counter() - started)
+        return result
+
     # --- day steps --------------------------------------------------------------------------
 
     def _fills(self, state: MarketState) -> None:
@@ -118,6 +132,12 @@ class _DailyLoop:
             ao = self.w.gate.lookup(t.approval_id)
             forced.append(bool(ao is not None and ao.order.forced))
         self.mtd.record(report.trades, forced)
+        for e in report.events:  # a cure whose fill was cancelled or cut was not complete
+            if e.kind is EventKind.FILLED or e.approval_id is None or e.client_id is None:
+                continue
+            ao = self.w.gate.lookup(e.approval_id)
+            if ao is not None and ao.order.forced:
+                self.w.monitor.record_cancelled_fill(e.client_id, ao.order.decision_day)
 
     def _client_events(self, day: int) -> set[str]:
         if day == 0:
@@ -194,6 +214,7 @@ class _DailyLoop:
             if not orders:
                 continue
             decision = w.gate.review_forced(orders, portfolio, client, market, account)
+            w.monitor.record_decision(decision)
             w.monitor.record_deviations(decision.permitted_deviations)
             self._submit(decision, "monitor", "passive_breach:" + ",".join(
                 sorted({f"{b.rule_id}:{b.key}" for b in breaches})))
@@ -222,30 +243,37 @@ class _DailyLoop:
             clients_with_events=with_events, credit_hit=hit, regime_changed=regime_changed,
         )
         for cid, trigger in triggers.items():
-            base = {"day": day, "client_id": cid, "trigger": trigger}
             if cid in corrected:
-                self.rec.proposals.append({**base, "skipped": "corrective batch pending"})
+                self.rec.proposals.append({"day": day, "client_id": cid, "trigger": trigger,
+                                           "skipped": "corrective batch pending"})
                 continue
-            client, portfolio = self.clients[cid], w.ledger.portfolio(cid)
-            account = self._account(cid, day)
-            start = len(w.decision_log.records)
-            proposal = w.portfolio_manager.propose(client, portfolio, market, view, account,
-                                                   trigger)
-            row: dict[str, object] = {
-                **base, "skipped": None, "decision": jsonable(proposal.decision),
-                "decision_outcome": [r.outcome.value for r in self._new_records(start)],
-                "orders": [jsonable(o) for o in proposal.orders],
-            }
-            if proposal.orders:
-                assessment = w.risk_officer.review(proposal.orders, portfolio, client, market,
-                                                   account)
-                row["risk"] = jsonable(assessment.model_dump(exclude={"orders"}))
-                row["orders_after_risk"] = [jsonable(o) for o in assessment.orders]
-                if assessment.orders:
-                    decision = w.gate.review(list(assessment.orders), portfolio, client, market,
-                                             account)
-                    self._submit(decision, "proposal", trigger)
-            self.rec.proposals.append(row)
+            self._timed("review", lambda c=cid, t=trigger: self._review(day, c, t, market, view))
+
+    def _review(self, day: int, cid: str, trigger: str, market: MarketContext,
+                view: MarketView) -> None:
+        """One account's Portfolio Manager -> Risk Officer -> gate review."""
+        w = self.w
+        base = {"day": day, "client_id": cid, "trigger": trigger}
+        client, portfolio = self.clients[cid], w.ledger.portfolio(cid)
+        account = self._account(cid, day)
+        start = len(w.decision_log.records)
+        proposal = w.portfolio_manager.propose(client, portfolio, market, view, account,
+                                               trigger)
+        row: dict[str, object] = {
+            **base, "skipped": None, "decision": jsonable(proposal.decision),
+            "decision_outcome": [r.outcome.value for r in self._new_records(start)],
+            "orders": [jsonable(o) for o in proposal.orders],
+        }
+        if proposal.orders:
+            assessment = w.risk_officer.review(proposal.orders, portfolio, client, market,
+                                               account)
+            row["risk"] = jsonable(assessment.model_dump(exclude={"orders"}))
+            row["orders_after_risk"] = [jsonable(o) for o in assessment.orders]
+            if assessment.orders:
+                decision = w.gate.review(list(assessment.orders), portfolio, client, market,
+                                         account)
+                self._submit(decision, "proposal", trigger)
+        self.rec.proposals.append(row)
 
     def _withdrawals(self, day: int) -> None:
         for cid in self.ids:
@@ -269,21 +297,26 @@ class _DailyLoop:
 
     # --- the loop ---------------------------------------------------------------------------
 
+    def _day(self, day: int) -> None:
+        w = self.w
+        state = w.market.state_at(day)
+        if day > 0:
+            self._timed("fills", lambda: self._fills(state))
+        with_events = self._timed("client_events", lambda: self._client_events(day))
+        market = MarketContext.build(state, w.market.history(day), w.compliance_config)
+        corrected = (self._timed("monitor", lambda: self._monitor(market)) if day > 0 else set())
+        view = self._timed("analyst", lambda: self._analyst(day))
+        self._timed("decisions", lambda: self._decisions(day, state, market, view, with_events,
+                                                        corrected))
+        self._withdrawals(day)
+        self._daily_values(state)
+        self.prev_state, self.prev_view = state, view
+
     def run(self, progress: ProgressFn | None) -> None:
         w = self.w
         n_days = w.market.n_days
         for day in range(n_days):
-            state = w.market.state_at(day)
-            if day > 0:
-                self._fills(state)
-            with_events = self._client_events(day)
-            market = MarketContext.build(state, w.market.history(day), w.compliance_config)
-            corrected = self._monitor(market) if day > 0 else set()
-            view = self._analyst(day)
-            self._decisions(day, state, market, view, with_events, corrected)
-            self._withdrawals(day)
-            self._daily_values(state)
-            self.prev_state, self.prev_view = state, view
+            self._timed("day_total", lambda d=day: self._day(d))
             if progress is not None:
                 progress(day, n_days)
 
@@ -318,11 +351,13 @@ def run_simulation(
     *,
     transport: Transport | None = None,
     on_llm_call: LLMObserver | None = None,
+    on_step: StepFn | None = None,
 ) -> RunResult:
     """Run one full simulation and write its artifacts; returns ids, paths and the summary.
 
     Raises :class:`InputError` / ``ClientsFileError`` for invalid inputs (see :func:`prepare`).
-    ``transport`` replaces the LLM's HTTP call (tests); ``on_llm_call`` observes model calls.
+    ``transport`` replaces the LLM's HTTP call (tests); ``on_llm_call`` observes model calls;
+    ``on_step`` receives stage timings (benchmarks).
     """
     started = time.perf_counter()
     settings, world = prepare(settings, transport)
@@ -330,7 +365,7 @@ def run_simulation(
         llm, log = world.llm, world.decision_log
         llm.on_attempt = lambda call: on_llm_call(call, llm, log)
     recorder = Recorder()
-    loop = _DailyLoop(world, recorder)
+    loop = _DailyLoop(world, recorder, on_step)
     loop.run(progress)
     run_id = settings.run_id()
     summary = build_summary(world, recorder, loop.client_history).model_copy(

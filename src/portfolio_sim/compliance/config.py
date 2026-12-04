@@ -97,6 +97,9 @@ class ComplianceConfig(_Frozen):
     risk_ceiling_overrides_class_min: bool = False
     """IPS precedence: in ``review_forced`` only, a batch may worsen a B3 ``class:min`` measure
     if it strictly reduces the B4 measure and worsens nothing else (a *permitted deviation*)."""
+    hard_cure_overrides_class_min: bool = False
+    """IPS precedence: in ``review_forced`` only, a batch that reduces a holding breaching H1/H2
+    may worsen the ``class:min`` measure of that holding's asset class (a permitted deviation)."""
     risk_model: RiskModelConfig
     vol_trend: VolTrendConfig | None = None
     """None = no trend adjustment (cure target ``ceiling * (1 - cure_margin)``)."""

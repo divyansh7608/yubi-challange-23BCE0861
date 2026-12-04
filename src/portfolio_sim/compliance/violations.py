@@ -53,8 +53,8 @@ class Repair(_Frozen):
 
 class PermittedDeviation(_Frozen):
     """A band measure an approved *forced* batch was allowed to worsen under the IPS precedence
-    policy (``risk_ceiling_overrides_class_min``): a B3 ``class:min`` measure, because the batch
-    strictly reduced the B4 volatility excess and worsened nothing else."""
+    policy: a B3 ``class:min`` measure, because the batch strictly reduced the B4 volatility
+    excess, or sold an H1/H2 holding of that class, and worsened nothing else."""
 
     client_id: str
     rule_id: str

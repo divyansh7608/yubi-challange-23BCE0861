@@ -15,6 +15,12 @@ A breach is identified by ``(client_id, rule_id, key)``. It is *cured* on the fi
 absent; cure time = cure day - open day. A breach is *blocked* on a day when curing it needs a
 SUSPENDED instrument (no trading is possible); blocked days pause the clock. ``overdue(day)``
 lists open breaches older than ``cure_window_days`` (K) net of blocked days.
+
+**Market-move overruns.** The monitor also counts, per breach, the days on which a *complete* cure
+was approved and filled: the whole corrective batch passed unchanged and, at that day's close, left
+the breach cured. If that happened every day and the breach is still older than K, prices moved
+back through the limit between decision and next close. Such a breach is **still overdue**; the
+count only records why (it never pauses the clock or excuses anything).
 """
 
 from __future__ import annotations
@@ -30,10 +36,10 @@ from portfolio_sim.domain.money import ZERO
 
 from .config import ComplianceConfig
 from .context import AccountContext, MarketContext, reserve_required
-from .corrective import plan_corrective
+from .corrective import batch_outcome, plan_corrective
 from .projection import ProjectedState, state_of
 from .rules import BandRule, HardRule, Rule, RuleContext, default_rules
-from .violations import PassiveBreach, PermittedDeviation
+from .violations import GateDecision, PassiveBreach, PermittedDeviation
 
 
 @dataclass
@@ -50,6 +56,9 @@ class OpenBreach:
     """Days on which the corrective planner found the cure limited by the IPS itself (B3 class
     minimum vs B4 volatility ceiling). Reporting only: does NOT pause the cure clock."""
     last_conflict_day: int = -1
+    full_cure_days: int = 0
+    """Days on which a complete cure of this breach was approved (and not cancelled at fill)."""
+    last_full_cure_day: int = -1
 
     def age(self, day: int) -> int:
         """Trading days open on ``day``, excluding blocked days."""
@@ -69,6 +78,8 @@ class CureRecord(BaseModel):
     blocked_days: int
     conflict_days: int = 0
     """See :attr:`OpenBreach.conflict_days` (evidence for a slow cure, never an excuse)."""
+    full_cure_days: int = 0
+    """See :attr:`OpenBreach.full_cure_days`."""
     resolution: Literal["cured", "permitted_deviation"] = "cured"
     """``permitted_deviation``: taken over by a permitted deviation on ``cured_day`` (the IPS
     precedence policy), not cured by restoring the measure."""
@@ -118,6 +129,8 @@ class ComplianceMonitor:
         self._cured: list[CureRecord] = []
         self._deviations: dict[tuple[str, str, str], DeviationRecord] = {}
         self._closed_deviations: list[DeviationRecord] = []
+        self._planned: dict[str, tuple[int, int, frozenset[tuple[str, str]]]] = {}
+        """Per client: (day, number of orders, breach keys the planned batch would cure)."""
 
     def record_deviations(self, deviations: Iterable[PermittedDeviation]) -> None:
         """Start tracking the permitted deviations of an approved forced batch (orchestrator)."""
@@ -133,7 +146,7 @@ class ComplianceMonitor:
                     client_id=breach.client_id, rule_id=breach.rule_id, key=breach.key,
                     opened_day=breach.opened_day, cured_day=d.day,
                     blocked_days=breach.blocked_days, conflict_days=breach.conflict_days,
-                    resolution="permitted_deviation",
+                    full_cure_days=breach.full_cure_days, resolution="permitted_deviation",
                 ))
             self._deviations[k] = DeviationRecord(
                 client_id=d.client_id, rule_id=d.rule_id, key=d.key,
@@ -235,7 +248,7 @@ class ComplianceMonitor:
                 self._cured.append(CureRecord(
                     client_id=e.client_id, rule_id=e.rule_id, key=e.key,
                     opened_day=e.opened_day, cured_day=day, blocked_days=e.blocked_days,
-                    conflict_days=e.conflict_days,
+                    conflict_days=e.conflict_days, full_cure_days=e.full_cure_days,
                 ))
         for k in sorted(self._deviations):
             if k[0] == client.client_id and k not in current:
@@ -253,16 +266,43 @@ class ComplianceMonitor:
         Also notes, on the open breaches of this client, any IPS conflict the planner hit today
         (counted once per day in ``conflict_days``; the cure clock is unaffected)."""
         account = account or AccountContext()
-        if not self.detect(portfolio, client, market, account):
+        breaches = self.detect(portfolio, client, market, account)
+        if not breaches:
             return []
         ctx = self._context(client, market, account)
-        orders, conflicts = plan_corrective(state_of(portfolio, market.state), client, ctx)
+        state = state_of(portfolio, market.state)
+        orders, conflicts = plan_corrective(state, client, ctx)
+        passes, remaining = batch_outcome(state, client, ctx, orders)
+        cures = {(b.rule_id, b.key) for b in breaches} - remaining if passes else set()
+        self._planned[client.client_id] = (market.day, len(orders), frozenset(cures))
         for rule_id, key in sorted(conflicts):
             entry = self._open.get((client.client_id, rule_id, key))
             if entry is not None and entry.last_conflict_day != market.day:
                 entry.last_conflict_day = market.day
                 entry.conflict_days += 1
         return orders
+
+    def record_decision(self, decision: GateDecision) -> None:
+        """Note the gate's verdict on today's corrective batch (orchestrator): a batch approved
+        whole and unchanged is a complete cure attempt for the breaches it was planned to cure."""
+        day, n_orders, cures = self._planned.get(decision.client_id, (-1, 0, frozenset()))
+        if (day != decision.day or decision.rejected or decision.repaired
+                or len(decision.approved) != n_orders or n_orders == 0):
+            return
+        for rule_id, key in sorted(cures):
+            entry = self._open.get((decision.client_id, rule_id, key))
+            if entry is not None and entry.last_full_cure_day != day:
+                entry.last_full_cure_day = day
+                entry.full_cure_days += 1
+
+    def record_cancelled_fill(self, client_id: str, decision_day: int) -> None:
+        """A forced order decided on ``decision_day`` was not (fully) filled: that day's cure
+        attempt was not complete after all (call before the fill day's scan)."""
+        for k in sorted(self._open):
+            entry = self._open[k]
+            if k[0] == client_id and entry.last_full_cure_day == decision_day:
+                entry.last_full_cure_day = -1
+                entry.full_cure_days -= 1
 
     def open_breaches(self) -> tuple[OpenBreach, ...]:
         """Breaches not cured yet, sorted by key."""

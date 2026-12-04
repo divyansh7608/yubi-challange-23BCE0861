@@ -24,7 +24,7 @@ replay:
 	uv run python -m portfolio_sim run --backend replay --replay $(REPLAY_FILE)
 
 bench:
-	@echo "bench not implemented yet (lands in Phase 11)"
+	uv run python -m portfolio_sim bench
 
 lint:
 	uv run ruff check .

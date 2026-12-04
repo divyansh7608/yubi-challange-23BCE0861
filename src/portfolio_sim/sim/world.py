@@ -20,6 +20,7 @@ from portfolio_sim.agents import (
 )
 from portfolio_sim.backends.adversarial import AdversarialBackend
 from portfolio_sim.backends.base import DecisionBackend, DecisionLog, DecisionRunner
+from portfolio_sim.backends.baselines import BaselineBackend
 from portfolio_sim.backends.llm import Budget, LLMBackend, ReplayBackend
 from portfolio_sim.backends.llm_config import LLMConfig, LLMEndpoint, llm_config_from_mapping
 from portfolio_sim.backends.llm_prompts import TEMPLATE_VERSIONS
@@ -53,6 +54,7 @@ from portfolio_sim.market import (
 )
 from portfolio_sim.market.simulator import MarketConfig
 from portfolio_sim.market.universe import Universe
+from portfolio_sim.reporting.config import ReportingConfig, reporting_config_from_mapping
 from portfolio_sim.risk import RiskOfficer
 
 from .settings import LLM_BACKENDS, RunSettings
@@ -82,6 +84,8 @@ class World:
     llm: LLMBackend | None = None
     """The primary backend when it is ``llm`` or ``replay`` (for call statistics)."""
     llm_config: LLMConfig | None = None
+    reporting: ReportingConfig | None = None
+    trading_days_per_year: int = 252
 
 
 def record_meta(settings: RunSettings) -> dict[str, Any]:
@@ -120,14 +124,19 @@ def make_llm_backend(
                 config.max_output_tokens)
 
 
-def make_backend(settings: RunSettings, agents_config: AgentsConfig) -> DecisionBackend:
-    """The primary decision backend for ``rule`` or ``adversarial``."""
+def make_backend(
+    settings: RunSettings, agents_config: AgentsConfig, config_data: dict[str, Any]
+) -> DecisionBackend:
+    """The primary decision backend for ``rule`` (or a baseline strategy) or ``adversarial``."""
     if settings.backend == "adversarial":
         if agents_config.adversarial is None:
             raise ValueError("backend 'adversarial' needs an 'agents.adversarial' config section")
         if settings.seed is None:
             raise ValueError("settings must be resolved first")
         return AdversarialBackend(agents_config.adversarial, settings.seed)
+    if settings.strategy != "agentic":
+        period = compliance_config_from_mapping(config_data).days_per_month
+        return BaselineBackend(agents_config, settings.strategy, period)
     return RuleBasedBackend(agents_config)
 
 
@@ -174,7 +183,7 @@ def build_world(
         ids = tuple(s.client.client_id for s in population.setups)
         primary = llm = make_llm_backend(settings, acfg, llm_cfg, ids, transport)
     else:
-        primary = make_backend(settings, acfg)
+        primary = make_backend(settings, acfg, config_data)
     runner = DecisionRunner(primary, log, fallback=RuleBasedBackend(acfg))
     classes = {a.id: a.asset_class for a in universe.assets.values()}
     return World(
@@ -197,4 +206,6 @@ def build_world(
         risk_officer=RiskOfficer(acfg.risk_officer, ccfg),
         llm=llm,
         llm_config=llm_cfg,
+        reporting=reporting_config_from_mapping(config_data),
+        trading_days_per_year=market_cfg.trading_days_per_year,
     )

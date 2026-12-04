@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from portfolio_sim.backends.llm_config import LLMEndpoint, llm_config_from_mapping
 from portfolio_sim.backends.replay import DEFAULT_REPLAY_PATH, ReplayFile
+from portfolio_sim.compliance.config import compliance_config_from_mapping
 from portfolio_sim.config_io import load_yaml
 
 Backend = Literal["rule", "llm", "replay", "adversarial"]
@@ -27,6 +28,9 @@ BACKENDS: tuple[str, ...] = ("rule", "llm", "replay", "adversarial")
 LLM_BACKENDS: frozenset[str] = frozenset({"llm", "replay"})
 
 RUN_ID_LENGTH = 12
+
+Strategy = Literal["agentic", "buy_and_hold", "monthly_rebalance"]
+STRATEGIES: tuple[str, ...] = ("agentic", "buy_and_hold", "monthly_rebalance")
 
 
 class OrchestratorConfig(BaseModel):
@@ -57,6 +61,8 @@ class RunSettings(BaseModel):
     scenario: Path | None = None
     """Scenario YAML; None = baseline (no injected events)."""
     backend: Backend = "rule"
+    strategy: Strategy = "agentic"
+    """Portfolio Manager policy: the agent system, or a benchmark baseline (rule backend only)."""
     config: Path = Path("config/simulation.yaml")
     universe: Path = Path("config/universe.yaml")
     clients: Path | None = None
@@ -84,6 +90,8 @@ class RunSettings(BaseModel):
             raise ValueError("record needs backend 'llm'")
         if self.replay is not None and self.backend != "replay":
             raise ValueError("replay needs backend 'replay'")
+        if self.strategy != "agentic" and self.backend != "rule":
+            raise ValueError("a baseline strategy needs backend 'rule'")
         return self
 
     def resolve(self, config_data: dict[str, Any]) -> RunSettings:
@@ -95,7 +103,12 @@ class RunSettings(BaseModel):
         if self.days is None:
             updates["days"] = int(config_data["trading_days"])
         if self.cadence is None:
-            updates["cadence"] = orchestrator_config_from_mapping(config_data).review_every_days
+            # The monthly baseline is only asked once a "month" (and on events).
+            updates["cadence"] = (
+                compliance_config_from_mapping(config_data).days_per_month
+                if self.strategy == "monthly_rebalance"
+                else orchestrator_config_from_mapping(config_data).review_every_days
+            )
         if self.backend in LLM_BACKENDS:
             updates.update(self._llm_defaults(config_data))
         return self.model_copy(update=updates)
@@ -142,6 +155,8 @@ class RunSettings(BaseModel):
             "scenario": file_digest(self.scenario) if self.scenario else None,
             "clients": file_digest(self.clients) if self.clients else None,
         }
+        if self.strategy != "agentic":
+            payload["strategy"] = self.strategy
         if self.backend in LLM_BACKENDS:
             payload.update(
                 llm_clients=self.llm_clients, llm_days=self.llm_days,

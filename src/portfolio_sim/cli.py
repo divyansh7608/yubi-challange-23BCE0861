@@ -1,13 +1,17 @@
-"""Command-line entry point: ``python -m portfolio_sim run [options]``.
+"""Command-line entry point: ``python -m portfolio_sim run|report|bench``.
 
 ``run`` is the default subcommand, so ``python -m portfolio_sim --seed 7`` (and
 ``docker run <image> --seed 7``) works too. Input problems (bad clients file, invalid config or
 scenario, backend not available) are printed to stderr with exit code 2; nothing is simulated.
+
+``run`` also writes ``<out>/report.html`` (with baseline and scenario comparisons). A problem
+while reporting is printed as a warning and never changes the exit code of a finished run.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,15 +22,20 @@ from pydantic import ValidationError
 from portfolio_sim.backends.replay import DEFAULT_REPLAY_PATH, RecordingAborted
 from portfolio_sim.clients.user_file import ClientsFileError
 from portfolio_sim.orchestrator import InputError, RunResult, run_simulation
+from portfolio_sim.reporting.report import build_report
+from portfolio_sim.sim.bench import run_bench
+from portfolio_sim.sim.compare import COMPARE_DIR, MANIFEST, run_comparisons
 from portfolio_sim.sim.llm_report import quality_lines
 from portfolio_sim.sim.record import record_run
-from portfolio_sim.sim.settings import BACKENDS, RunSettings
+from portfolio_sim.sim.settings import BACKENDS, STRATEGIES, RunSettings
 from portfolio_sim.sim.summary import Summary
 
 EXIT_OK = 0
 EXIT_INPUT_ERROR = 2
 EXIT_RECORDING_ABORTED = 3
-SUBCOMMANDS = ("run",)
+EXIT_BENCH_FAILURES = 1
+SUBCOMMANDS = ("run", "report", "bench")
+REPORT_NAME = "report.html"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -39,6 +48,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--days", type=int, help="trading days (default: config trading_days)")
     run.add_argument("--scenario", type=Path, help="scenario YAML (default: baseline)")
     run.add_argument("--backend", choices=BACKENDS, default="rule", help="decision backend")
+    run.add_argument("--strategy", choices=STRATEGIES, default="agentic",
+                     help="portfolio manager: the agents, or a benchmark baseline")
+    run.add_argument("--no-report", action="store_true",
+                     help="do not write report.html or run its comparisons")
     run.add_argument("--config", type=Path, default=Path("config/simulation.yaml"))
     run.add_argument("--universe", type=Path, default=Path("config/universe.yaml"))
     run.add_argument("--clients", type=Path, help="user clients file (YAML or CSV)")
@@ -53,6 +66,20 @@ def build_parser() -> argparse.ArgumentParser:
                      help="llm: record every call to this file (resumes if it exists)")
     run.add_argument("--replay", type=Path,
                      help=f"replay: record file (default {DEFAULT_REPLAY_PATH.as_posix()})")
+
+    report = sub.add_parser("report", help="rebuild report.html from a finished run")
+    report.add_argument("--out", type=Path, default=Path("reports"), help="output root directory")
+    report.add_argument("--run-dir", type=Path, help="run directory (default: the latest run)")
+
+    bench = sub.add_parser("bench", help="seeds x scenarios x strategies -> benchmarks.md")
+    bench.add_argument("--config", type=Path, default=Path("config/simulation.yaml"))
+    bench.add_argument("--universe", type=Path, default=Path("config/universe.yaml"))
+    bench.add_argument("--out", type=Path, default=Path("reports"), help="output root directory")
+    bench.add_argument("--seeds", type=int, help="number of seeds (default: config bench.seeds)")
+    bench.add_argument("--days", type=int, help="trading days (default: config trading_days)")
+    bench.add_argument("--workers", type=int, help="processes (default: <= bench.max_workers)")
+    bench.add_argument("--replay", type=Path, default=DEFAULT_REPLAY_PATH,
+                       help="record file for the rule vs LLM comparison")
     return parser
 
 
@@ -67,7 +94,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 def settings_from_args(ns: argparse.Namespace) -> RunSettings:
     """Validated :class:`RunSettings` from parsed arguments (raises ValidationError)."""
     return RunSettings(
-        seed=ns.seed, days=ns.days, scenario=ns.scenario, backend=ns.backend, config=ns.config,
+        seed=ns.seed, days=ns.days, scenario=ns.scenario, backend=ns.backend,
+        strategy=ns.strategy, config=ns.config,
         universe=ns.universe, clients=ns.clients, cadence=ns.cadence, out=ns.out,
         llm_clients=ns.llm_clients, llm_days=ns.llm_days, llm_max_calls=ns.llm_max_calls,
         record=ns.record, replay=ns.replay,
@@ -111,11 +139,12 @@ def format_summary(result: RunResult) -> str:
     rows = [
         ("Active breaches", f"{s.active_breaches}   (unsuitable trades: {s.unsuitable_trades})"),
         ("Passive breaches", (f"{s.passive_breaches} (cure: {cure}; overdue > "
-                              f"{s.cure_window_days}d: {s.overdue_cures}; open at end: "
+                              f"{s.cure_window_days}d: {s.overdue_cures}, of which market-move "
+                              f"{s.overdue_market_move}; open at end: "
                               f"{s.passive_breaches_open_at_end})")),
         ("  by rule", by_rule),
-        ("Permitted deviations", (f"{s.permitted_deviations} (B3 class-min under the B4 risk "
-                                  f"ceiling; max open {dev_max}; open at end "
+        ("Permitted deviations", (f"{s.permitted_deviations} (B3 class-min under IPS precedence: "
+                                  f"B4 ceiling or H1/H2 cure; max open {dev_max}; open at end "
                                   f"{s.permitted_deviations_open_at_end})")),
         ("Proposals", (f"{s.proposals} with {s.orders_proposed} orders; approved "
                        f"{s.orders_approved}, repaired {s.orders_repaired}, rejected "
@@ -148,17 +177,79 @@ def format_summary(result: RunResult) -> str:
     return "\n".join([head, *(f"  {k + ':':<22} {v}" for k, v in rows)])
 
 
+def _saved_summary(out: Path) -> dict:
+    return json.loads((out / "summary.json").read_text(encoding="utf-8"))
+
+
+def write_run_report(settings: RunSettings, result: RunResult) -> Path:
+    """Comparisons, then ``<out>/report.html`` for a finished run (never touches its files)."""
+    manifest, unavailable = run_comparisons(settings, result.run_id, result.runtime_seconds)
+    return build_report(result.run_dir, settings.out / REPORT_NAME, manifest=manifest,
+                        unavailable=unavailable, runtime_seconds=result.runtime_seconds)
+
+
+def _report_command(ns: argparse.Namespace) -> Path:
+    """Rebuild the report; comparisons are used only if they belong to the same run."""
+    run_dir = Path(ns.run_dir or _saved_summary(ns.out)["run_dir"])
+    manifest = runtime = None
+    path = ns.out / COMPARE_DIR / MANIFEST
+    if path.is_file():
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        if stored.get("main_run_id") == run_dir.name:
+            manifest = stored
+    if (ns.out / "summary.json").is_file():
+        saved = _saved_summary(ns.out)
+        if saved["run_id"] == run_dir.name:
+            runtime = saved["runtime_seconds"]
+    return build_report(run_dir, ns.out / REPORT_NAME, manifest=manifest,
+                        runtime_seconds=runtime)
+
+
+def _run(ns: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    settings = settings_from_args(ns)
+    if settings.record is not None:
+        result = record_run(settings, lambda line: print(line, file=out, flush=True))
+    else:
+        result = run_simulation(settings)
+    print(format_summary(result), file=out, flush=True)
+    if not ns.no_report:
+        try:
+            path = write_run_report(settings, result)
+        except Exception as exc:  # noqa: BLE001 - the run succeeded; only the report did not
+            print(f"warning: report not written: {type(exc).__name__}: {exc}", file=err)
+        else:
+            print(f"  {'Report:':<22} {path.as_posix()}", file=out)
+    return EXIT_OK
+
+
+def _bench(ns: argparse.Namespace, out: TextIO) -> int:
+    base = RunSettings(config=ns.config, universe=ns.universe, out=ns.out, days=ns.days)
+    try:
+        path, failed = run_bench(
+            base, ns.out / "benchmarks.md", lambda line: print(line, file=out, flush=True),
+            seeds=ns.seeds, workers=ns.workers, replay=ns.replay)
+    except (ValueError, TypeError, KeyError, OSError) as exc:
+        raise InputError(f"{type(exc).__name__}: {exc}") from exc
+    print(f"wrote {path.as_posix()}" + (f" ({failed} runs FAILED)" if failed else ""), file=out)
+    return EXIT_BENCH_FAILURES if failed else EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None,
          stderr: TextIO | None = None) -> int:
     """Run the CLI; returns the process exit code."""
     out, err = stdout or sys.stdout, stderr or sys.stderr
     ns = parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        settings = settings_from_args(ns)
-        if settings.record is not None:
-            result = record_run(settings, lambda line: print(line, file=out, flush=True))
-        else:
-            result = run_simulation(settings)
+        if ns.command == "bench":
+            return _bench(ns, out)
+        if ns.command == "report":
+            try:
+                path = _report_command(ns)
+            except (OSError, KeyError, ValueError) as exc:
+                raise InputError(f"{type(exc).__name__}: {exc}") from exc
+            print(f"wrote {path.as_posix()}", file=out)
+            return EXIT_OK
+        return _run(ns, out, err)
     except RecordingAborted as exc:
         print(f"error: recording stopped: {exc}\nCalls made so far are saved; fix the server "
               "and run the same command again to resume.", file=err)
@@ -171,8 +262,6 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None,
     except (InputError, ValidationError) as exc:
         print(f"error: {exc}", file=err)
         return EXIT_INPUT_ERROR
-    print(format_summary(result), file=out)
-    return EXIT_OK
 
 
 if __name__ == "__main__":

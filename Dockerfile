@@ -3,7 +3,8 @@ FROM python:3.12.16-slim-bookworm
 COPY --from=ghcr.io/astral-sh/uv:0.13.12 /uv /uvx /bin/
 
 ENV UV_PYTHON_DOWNLOADS=never \
-    UV_PROJECT_ENVIRONMENT=/app/.venv
+    UV_PROJECT_ENVIRONMENT=/app/.venv \
+    MPLCONFIGDIR=/tmp/matplotlib
 
 WORKDIR /app
 

@@ -101,6 +101,8 @@ class CaseResult:
     report: OracleReport
     hashes: dict[str, str]
     runtime_seconds: float
+    passive: list[dict[str, Any]]
+    """Rows of passive_breaches.jsonl."""
 
 
 def _case_config(out_root: Path, n_clients: int) -> Path:
@@ -115,10 +117,11 @@ def run_case(case: Case, out_root: Path) -> CaseResult:
     result = run_simulation(RunSettings(seed=case.seed, backend=case.backend, config=config,
                                         universe=UNIVERSE, scenario=scenario_path(case.scenario),
                                         out=work / "out"))
-    report = check_run(load_run(result.run_dir), CureTolerance.load())
+    run = load_run(result.run_dir)
+    report = check_run(run, CureTolerance.load())
     hashes = {n: hashlib.sha256((result.run_dir / n).read_bytes()).hexdigest()
               for n in ARTIFACT_FILES}
-    return CaseResult(result.summary, report, hashes, result.runtime_seconds)
+    return CaseResult(result.summary, report, hashes, result.runtime_seconds, run.passive)
 
 
 def run_matrix(cases: list[Case], out_root: Path) -> dict[Case, CaseResult]:

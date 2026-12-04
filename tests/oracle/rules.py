@@ -116,9 +116,10 @@ def batch_violations(
 ) -> list[str]:
     """Every rule broken by applying ``approved`` to the situation (empty = compliant).
 
-    IPS precedence policy (forced only, config flag on, account in B4 breach): B3 ``class:min``
-    worsenings are allowed iff they are the only problems and B4 strictly falls; they are then
-    appended to ``permitted`` instead of being reported."""
+    IPS precedence policy (forced only, config flags on): B3 ``class:min`` worsenings are
+    allowed iff they are the only problems and each one is covered either by a strict fall of a
+    breached B4, or by the batch selling some of an excluded / unsuitable holding of that very
+    class. They are then appended to ``permitted`` instead of being reported."""
     cfg, client, ips = s.cfg, s.client, s.client.ips
     assets, close = s.assets, s.close
     out: list[str] = []
@@ -180,10 +181,19 @@ def batch_violations(
         if ma.get(k, ZERO) > mb.get(k, ZERO) + tol:
             worsened.append(k)
     b4_before, b4_after = mb.get("B4", ZERO), ma.get("B4", ZERO)
-    if (forced and cfg.risk_ceiling_overrides_class_min and worsened and not out
+    b4_cure = (cfg.risk_ceiling_overrides_class_min and b4_before > cfg.vol_tolerance
+               and b4_after < b4_before - cfg.vol_tolerance + D("1e-12"))
+    hard_cured: set[str] = set()  # "B3 <class>:min" keys an H1/H2 sale may excuse
+    if cfg.hard_cure_overrides_class_min:
+        for iid, q in s.qty.items():
+            a = assets[iid]
+            banned = (iid in ips.excluded_instruments or a.sector in ips.excluded_sectors
+                      or a.risk_score > client.max_risk_score)
+            if q > 0 and banned and qty_after.get(iid, 0) < q:
+                hard_cured.add(f"B3 {a.asset_class}:min")
+    if (forced and worsened and not out
             and all(k.startswith("B3 ") and k.endswith(":min") for k in worsened)
-            and b4_before > cfg.vol_tolerance
-            and b4_after < b4_before - cfg.vol_tolerance + D("1e-12")):
+            and all(b4_cure or k in hard_cured for k in worsened)):
         if permitted is not None:
             permitted.extend(worsened)
         worsened = []

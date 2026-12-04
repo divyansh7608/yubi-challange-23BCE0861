@@ -75,6 +75,9 @@ class Summary(BaseModel):
     mean_cure_days: float | None
     max_cure_days: int | None
     overdue_cures: int
+    overdue_market_move: int
+    """Subset of ``overdue_cures``: a complete cure was approved and filled every day, and the
+    market moved the account back through the limit each time. Still counted as overdue."""
     cure_window_days: int
     breach_client_days: int
     passive_by_rule: dict[str, PassiveStats]
@@ -288,6 +291,10 @@ def build_summary(world: World, rec: Recorder, history: ClientHistory) -> Summar
         mean_cure_days=round(sum(cure_days) / len(cure_days), 4) if cure_days else None,
         max_cure_days=max(cure_days) if cure_days else None,
         overdue_cures=overdue,
+        overdue_market_move=sum(
+            1 for c in cured if c.cure_days > k and c.full_cure_days >= c.cure_days) + sum(
+            1 for b in still_open
+            if b.age(last_day) > k and b.full_cure_days >= b.age(last_day)),
         cure_window_days=k,
         breach_client_days=rec.breach_detections,
         passive_by_rule=passive_stats(world),

@@ -42,7 +42,7 @@ from portfolio_sim.backends.base import (
     DecisionRunner,
     InvalidDecision,
 )
-from portfolio_sim.backends.heuristics.client_relations import keyword_triage
+from portfolio_sim.backends.heuristics import client_relations as rule_heuristics
 from portfolio_sim.clients.event_views import (
     ExclusionRequestView,
     MessageView,
@@ -208,7 +208,7 @@ class ClientRelationsAgent:
                 continue
             t, source = given.get(e.event_id), used
             if t is None:
-                t, source = keyword_triage(e.event_id, e.text), RULE_TRIAGE
+                t, source = rule_heuristics.keyword_triage(e.event_id, e.text), RULE_TRIAGE
             out.append(TriagedMessage(**t.model_dump(), source=source))
         return tuple(out)
 
