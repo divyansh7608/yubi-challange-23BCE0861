@@ -2,8 +2,8 @@
 
 **Candidate Name:** Divyansh Agrawal
 **Institution & Roll Identifier:** VIT | 23BCE0861
-**GitHub Repository Link:** [URL]
-**Target Commit Hash:** [SHA]
+**GitHub Repository Link:** (https://github.com/divyansh7608/yubi-challange-23BCE0861.git)
+**Target Commit Hash:** b73650b342812817101306dc710f744cd115aa0d
 
 ## 1. Problem Definition
 A multi-agent system manages 50 simulated client accounts for 504 trading days under per-client Investment Policy Statements (IPS): hard rules (exclusions, suitability, liquidity) and allocation/risk/turnover bands. Required: zero active breaches and unsuitable trades through deposits, withdrawals, profile changes, stress, downgrades and adversarial messages.
