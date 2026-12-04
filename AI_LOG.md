@@ -75,7 +75,7 @@ Running log of mistakes made by Claude Code during development: what it did wron
 ## 2026-12-04 – Phase 8 – CLI first caught every ValueError/TypeError as an "input error"
 - What the AI did wrong: The first version of `cli.main` wrapped the whole `run_simulation` call in `except (..., ValueError, TypeError)` and turned any of them into "error: ..." with exit code 2. A genuine bug inside the daily loop (most domain errors here are `ValueError`s, e.g. `LedgerError`) would then have been reported as a bad user input, with no traceback. That hides exactly the failures that must be loud.
 - How I noticed: Self-review of `cli.py` right after writing it, before the first run.
-- Fix: Input handling is now a separate step. `orchestrator.prepare()` loads the config, universe, scenario and clients file, resolves the settings, checks the backend, and wraps any failure there in `InputError`. `ClientsFileError` passes through with its full problem list. The CLI catches only `InputError`, `ClientsFileError` and settings `ValidationError`; anything raised later in the loop propagates with its traceback. Guarded by `tests/unit/test_cli.py` (`test_unavailable_backend_exit_2`, `test_invalid_clients_file_lists_every_problem_and_exits_2`, `test_bad_config_and_scenario_exit_2`).
+- Fix: Input handling is now a separate step. `orchestrator.prepare()` loads the config, universe, scenario and clients file, resolves the settings, checks the backend, and wraps any failure there in `InputError`. `ClientsFileError` passes through with its full problem list. The CLI catches only `InputError`, `ClientsFileError` and settings `ValidationError`; anything raised later in the loop propagates with its traceback. Guarded by `tests/unit/test_cli.py` (`test_unavailable_backend_exit_2`, renamed in Phase 10 to `test_missing_replay_file_exits_2` when the llm backend became available; `test_invalid_clients_file_lists_every_problem_and_exits_2`, `test_bad_config_and_scenario_exit_2`).
 
 ## 2026-12-04 – Phase 8 – Two new tests were wrong on the first run
 - What the AI did wrong:
@@ -251,3 +251,18 @@ Running log of mistakes made by Claude Code during development: what it did wron
 - What the AI did wrong: `CureProblem` computed weights as value / total without checking for a zero-value account (possible when a withdrawal is due on an empty portfolio).
 - How I noticed: the existing Hypothesis test `test_monitor_corrections_pass_through_gate_safely` failed.
 - Fix: no fallback for a zero-value account. Guarded by `test_an_empty_account_with_a_withdrawal_due_does_not_crash_the_planner`.
+
+## 2026-12-04 – Phase 12 – Dashboard defaults assumed the crash scenario fits a short run
+- What the AI did wrong: The Attack Lab's adversarial-run form defaulted to the crash scenario with a 60-day horizon, and the new dashboard test fixture used the shipped `crash.yaml` for a 60-day run. The shipped crash is on day 250 (crisis regime from day 255), so both were rejected with `ScenarioError: ... outside horizon`.
+- How I noticed: the first run of `tests/integration/test_dashboard.py` errored in the `run` fixture, and after fixing the fixture `test_attack_lab_adversarial_run_has_zero_breaches` failed (the page showed the input error instead of the metrics).
+- Fix: the fixture writes its own crash scenario inside the 60-day horizon; the Attack Lab defaults to baseline and labels the crash option "needs >= 256 days". Guarded by `test_attack_lab_adversarial_run_has_zero_breaches` and `test_market_artifact_is_complete`.
+
+## 2026-12-04 – Phase 12 – README example command did not run
+- What the AI did wrong: The first README draft showed `run --seed 7 --days 252 --scenario config/scenarios/crash.yaml --clients data/sample_clients.yaml` and said the crash needs more than 295 days. Both were wrong: 252 days is before the crash's day-255 regime shift, and the sample clients file has a withdrawal on day 300; the real minimum for the crash is 256 days.
+- How I noticed: running every README command as 12.3 requires (exit code 2 with the scenario error, then the clients-file error).
+- Fix: the example uses `--days 504` and the README states the real horizon requirements (checked by running them). No automated test guards README text.
+
+## 2026-12-04 – Phase 12 – PowerShell wrote a UTF-8 BOM into cli.py
+- What the AI did wrong: I edited `src/portfolio_sim/cli.py` with PowerShell `Set-Content -Encoding utf8`, which in Windows PowerShell 5.1 prepends a byte-order mark to the file.
+- How I noticed: `git diff` showed an invisible change on line 1 of the docstring.
+- Fix: stripped the BOM and checked that no file under src/, tests/ or config/ has one; later edits use .NET `WriteAllText` (no BOM) or the editor tools. No automated test guards this.

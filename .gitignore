@@ -4,7 +4,11 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .hypothesis/
+.mypy_cache/
+*.egg-info/
 .env
+.env.*
+!.env.example
 reports/*
 !reports/benchmarks.md
 

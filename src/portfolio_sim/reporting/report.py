@@ -65,7 +65,7 @@ def _performance_rows(tables: Mapping[str, pd.DataFrame]) -> list[dict[str, Any]
     return rows
 
 
-def _band_history(run: RunData, client_id: str, days: pd.Index) -> dict[str, pd.DataFrame]:
+def band_history(run: RunData, client_id: str, days: pd.Index) -> dict[str, pd.DataFrame]:
     """Per asset class: min / target / max on every day (IPS changes take effect on their day)."""
     states = sorted((r for r in run.client_history if r["client_id"] == client_id),
                     key=lambda r: r["day"])
@@ -88,7 +88,7 @@ def _allocation_chart(run: RunData) -> tuple[str, list[str]]:
     samples = []
     for cid in chosen:
         daily = run.daily[run.daily["client_id"] == cid].set_index("day")
-        samples.append((f"{cid} {profiles[cid]}", daily, _band_history(run, cid, daily.index)))
+        samples.append((f"{cid} {profiles[cid]}", daily, band_history(run, cid, daily.index)))
     return charts.allocation_vs_bands(samples, ASSET_CLASSES), chosen
 
 

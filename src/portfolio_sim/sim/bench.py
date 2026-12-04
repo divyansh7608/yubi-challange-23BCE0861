@@ -48,6 +48,7 @@ class BenchJob:
 
     @property
     def name(self) -> str:
+        """``scenario/strategy/seed`` label of the job."""
         return f"{self.scenario}/{self.strategy}/{self.seed}"
 
 

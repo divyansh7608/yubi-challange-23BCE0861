@@ -35,6 +35,8 @@ ARTIFACT_FILES: tuple[str, ...] = (
     "client_history.jsonl",
     "agent_decisions.jsonl",
     "llm_calls.jsonl",
+    "market.csv",
+    "scenario.json",
     "metrics.json",
 )
 

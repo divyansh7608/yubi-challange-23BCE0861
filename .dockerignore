@@ -7,3 +7,8 @@ reports
 .pytest_cache
 .ruff_cache
 .hypothesis
+.mypy_cache
+.env.*
+**/*.pyc
+*.egg-info
+.claude

@@ -1,4 +1,4 @@
-"""Command-line entry point: ``python -m portfolio_sim run|report|bench``.
+"""Command-line entry point: ``python -m portfolio_sim run|report|bench|dashboard``.
 
 ``run`` is the default subcommand, so ``python -m portfolio_sim --seed 7`` (and
 ``docker run <image> --seed 7``) works too. Input problems (bad clients file, invalid config or
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -34,7 +35,7 @@ EXIT_OK = 0
 EXIT_INPUT_ERROR = 2
 EXIT_RECORDING_ABORTED = 3
 EXIT_BENCH_FAILURES = 1
-SUBCOMMANDS = ("run", "report", "bench")
+SUBCOMMANDS = ("run", "report", "bench", "dashboard")
 REPORT_NAME = "report.html"
 
 
@@ -80,6 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--workers", type=int, help="processes (default: <= bench.max_workers)")
     bench.add_argument("--replay", type=Path, default=DEFAULT_REPLAY_PATH,
                        help="record file for the rule vs LLM comparison")
+
+    dash = sub.add_parser("dashboard", help="start the Streamlit dashboard (port 8501)")
+    dash.add_argument("--port", type=int, default=8501)
+    dash.add_argument("--address", default=os.environ.get("DASHBOARD_ADDRESS"),
+                      help="bind address (default: Streamlit's; Docker sets 0.0.0.0)")
     return parser
 
 
@@ -242,6 +248,10 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None,
     try:
         if ns.command == "bench":
             return _bench(ns, out)
+        if ns.command == "dashboard":
+            from portfolio_sim.dashboard import launch  # lazy: streamlit only when asked
+
+            return launch(ns.port, ns.address)
         if ns.command == "report":
             try:
                 path = _report_command(ns)

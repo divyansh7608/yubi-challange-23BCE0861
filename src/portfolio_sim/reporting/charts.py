@@ -17,6 +17,7 @@ from pathlib import Path
 os.environ.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "portfolio_sim_mpl"))
 
 import pandas as pd
+from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.ticker import PercentFormatter
 
@@ -26,7 +27,7 @@ INK, MUTED, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 _DPI = 110
 
 
-def _style(ax) -> None:
+def _style(ax: Axes) -> None:
     ax.grid(True, color=GRID, linewidth=0.6)
     ax.set_axisbelow(True)
     for side in ("top", "right"):
@@ -36,7 +37,7 @@ def _style(ax) -> None:
     ax.tick_params(colors=MUTED, labelsize=8, length=0)
 
 
-def _title(ax, text: str) -> None:
+def _title(ax: Axes, text: str) -> None:
     ax.set_title(text, fontsize=9.5, color=INK, loc="left")
 
 

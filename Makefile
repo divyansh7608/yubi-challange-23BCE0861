@@ -1,4 +1,4 @@
-.PHONY: install test test-all run record replay bench lint
+.PHONY: install test test-all run record replay bench lint dashboard
 
 # Model used by `make record` (override: make record LLM_MODEL=qwen2.5:7b)
 RECORD_MODEL := $(or $(LLM_MODEL),qwen2.5:3b)
@@ -28,3 +28,7 @@ bench:
 
 lint:
 	uv run ruff check .
+
+# Streamlit dashboard on http://localhost:8501 (Ctrl+C to stop)
+dashboard:
+	uv run python -m portfolio_sim dashboard

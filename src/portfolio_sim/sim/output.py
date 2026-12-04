@@ -8,7 +8,7 @@ run directory byte for byte.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -65,6 +65,21 @@ def _deviation_rows(world: World) -> list[dict[str, Any]]:
         for d in world.monitor.deviation_records
     ]
     return sorted(rows, key=lambda r: (r["opened_day"], r["client_id"], r["rule_id"], r["key"]))
+
+
+MARKET_HEADER = ("day", "regime", "instrument_id", "open", "close", "status", "risk_score")
+
+
+def _market_rows(world: World) -> Iterator[tuple[Any, ...]]:
+    """Long-format price path with the true (hidden) regime: for reporting / the dashboard only,
+    written after the run, so no agent can ever read it."""
+    regimes = world.market.regime_path()
+    for day in range(world.market.n_days):
+        state = world.market.state_at(day)
+        for iid in world.market.instrument_ids:
+            asset = state.assets[iid]
+            yield (day, regimes[day], iid, state.open[iid], state.close[iid],
+                   asset.status.value, asset.risk_score)
 
 
 def _metrics(world: World, summary: Summary) -> dict[str, Any]:
@@ -147,6 +162,8 @@ def write_outputs(
     write_jsonl(run_dir / "agent_decisions.jsonl", world.decision_log.records)
     # empty for the rule and adversarial backends
     write_jsonl(run_dir / "llm_calls.jsonl", world.llm.call_rows() if world.llm else [])
+    write_csv(run_dir / "market.csv", MARKET_HEADER, _market_rows(world))
+    write_json(run_dir / "scenario.json", jsonable(world.scenario))
     write_json(run_dir / "metrics.json", _metrics(world, summary))
 
     out.mkdir(parents=True, exist_ok=True)

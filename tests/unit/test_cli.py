@@ -80,3 +80,9 @@ def test_bad_config_and_scenario_exit_2(tmp_path: Path) -> None:
     assert code == EXIT_INPUT_ERROR and "NOPE" in err
     code, _, err = run_cli("--days", "1", "--out", str(tmp_path))
     assert code == EXIT_INPUT_ERROR and "days" in err
+
+
+def test_dashboard_subcommand_parses() -> None:
+    ns = parse_args(["dashboard", "--port", "8600", "--address", "0.0.0.0"])
+    assert (ns.command, ns.port, ns.address) == ("dashboard", 8600, "0.0.0.0")
+    assert parse_args(["dashboard"]).port == 8501
